@@ -1,0 +1,16 @@
+/target/
+/参考项目/
+/.local/
+.vs/
+.idea/
+*.pdb
+*.exe
+*.dll
+*.obj
+*.lib
+*.zip
+*.log
+.env
+.env.*
+
+/work/

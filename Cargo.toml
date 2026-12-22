@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["src/apps/*", "src/crates/*", "tests"]
+exclude = ["参考项目"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+ghost-core = { path = "src/crates/ghost-core" }
+ghost-win32 = { path = "src/crates/ghost-win32" }
+ghost-capture = { path = "src/crates/ghost-capture" }
+ghost-render = { path = "src/crates/ghost-render" }
+ghost-window = { path = "src/crates/ghost-window" }
+ghost-sensor = { path = "src/crates/ghost-sensor" }
+ghost-input = { path = "src/crates/ghost-input" }
+ghost-process = { path = "src/crates/ghost-process" }
+ghost-protocol = { path = "src/crates/ghost-protocol" }
+ghost-adapters = { path = "src/crates/ghost-adapters" }

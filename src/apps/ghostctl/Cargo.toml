@@ -1,0 +1,12 @@
+[package]
+name = "ghostctl"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ghost-protocol.workspace = true
+ghost-window.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+serde_json = "1"
+serde = "1"

@@ -1,0 +1,10 @@
+[package]
+name = "ghost-window"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ghost-core.workspace = true
+ghost-win32.workspace = true
+ghost-protocol.workspace = true

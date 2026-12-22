@@ -1,0 +1,9 @@
+[package]
+name = "ghost-watchdog"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ghost-process.workspace = true
+ghost-window.workspace = true
