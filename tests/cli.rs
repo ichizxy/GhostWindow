@@ -117,6 +117,9 @@ fn help_is_discoverable_without_creating_runtime_state() {
         "--windows",
         "--add",
         "--rule",
+        "--profile",
+        "--tray-icon",
+        "--profiles",
         "--sessions",
         "--release",
         "--recover",
@@ -131,7 +134,7 @@ fn help_is_discoverable_without_creating_runtime_state() {
 #[test]
 fn settings_follow_the_executable_not_the_working_directory() {
     let app = Install::new();
-    let defaults = json!({"mode":"hover","hold":"Ctrl+Alt+F9","holdMs":0,"hoverMs":300});
+    let defaults = json!({"mode":"hover","hold":"Ctrl+Alt+F9","holdMs":0,"hoverMs":300,"revealMs":0,"marginPx":0,"opacity":100,"strategy":"native","latch":false,"hideSwitcher":false});
     assert_eq!(app.query("--settings", 0), defaults);
     let path = app.0.join("runtime/A2/keys.json");
     assert!(!path.exists());
@@ -145,10 +148,73 @@ fn settings_follow_the_executable_not_the_working_directory() {
     let settings = json!({"mode":"hold","hold":"Alt","holdMs":125,"hoverMs":0});
     let config = json!({"bindings":keys,"settings":settings}).to_string();
     fs::write(&path, &config).unwrap();
-    assert_eq!(app.query("--settings", 0), settings);
+    let mut upgraded = defaults.clone();
+    for (key, value) in settings.as_object().unwrap() {
+        upgraded[key] = value.clone()
+    }
+    assert_eq!(app.query("--settings", 0), upgraded);
     assert_eq!(fs::read_to_string(&path).unwrap(), config);
     fs::write(&path, "{").unwrap();
     assert_eq!(app.query("--settings", 1)["error"], "hotkey_config");
+    assert_eq!(fs::read_to_string(path).unwrap(), "{");
+}
+
+#[test]
+fn transparent_tray_is_global_and_default_off() {
+    let app = Install::new();
+    let read = || app.query("--tray-icon", 0)["transparentTray"].clone();
+    assert_eq!(read(), false);
+    let defaults = app.query("--settings", 0);
+    app.query_args(&["--tray-icon", "transparent"], 0);
+    assert_eq!(read(), true);
+    assert_eq!(app.query("--settings", 0), defaults);
+    assert_eq!(app.query_args(&["--tray-icon", "off"], 1)["error"], "usage");
+    assert_eq!(read(), true);
+    app.query_args(&["--tray-icon", "normal"], 0);
+    assert_eq!(read(), false);
+}
+
+#[test]
+fn app_rules_persist_independently_and_reject_invalid_edits() {
+    let app = Install::new();
+    let exe = r"C:\示例\Player.exe";
+    let profile = |fields: &[&str], code| {
+        let mut args = vec!["--profile", exe];
+        args.extend_from_slice(fields);
+        app.query_args(&args, code)
+    };
+    let defaults = app.query("--settings", 0);
+    let saved = profile(
+        &[
+            "revealMs=250",
+            "marginPx=6",
+            "hold=MButton",
+            "strategy=alpha",
+            "opacity=65",
+            "latch=on",
+        ],
+        0,
+    );
+    assert_eq!(saved[0]["auto"], false);
+    assert_eq!(saved[0]["rule"]["opacity"], 65);
+    assert_eq!(saved[0]["rule"]["hold"], "MButton");
+    assert_eq!(profile(&["auto=on"], 0)[0]["auto"], true);
+    assert_eq!(profile(&["auto=off"], 0), saved);
+    for input in [
+        "marginPx=101",
+        "opacity=9",
+        "revealMs=60001",
+        "strategy=bad",
+        "auto=yes",
+    ] {
+        profile(&[input], 1);
+        assert_eq!(app.query("--profiles", 0), saved);
+    }
+    assert_eq!(app.query("--settings", 0), defaults);
+    assert_eq!(profile(&["remove"], 0), json!([]));
+    let path = app.0.join("runtime/A2/profiles.json");
+    fs::write(&path, "{").unwrap();
+    assert_eq!(profile(&["auto=on"], 1)["error"], "profile_config");
     assert_eq!(fs::read_to_string(path).unwrap(), "{");
 }
 

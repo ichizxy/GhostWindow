@@ -6,7 +6,9 @@ impl Lease {
         self.identity(true)?;
         let actual = read(self.h())?;
         let visible = self.visible();
+        let alpha = self.current_alpha();
         let tab = !self.has("tab");
+        let tool = self.style() & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW) == WS_EX_TOOLWINDOW;
         let b = bounds(self.hwnd)?;
         let sensor = self.sensor_bounds(b)?;
         let display = |r: Rect| format!("{{X={},Y={},Width={},Height={}}}", r.x, r.y, r.w, r.h);
@@ -42,10 +44,12 @@ impl Lease {
             "whole": self.whole,
             "hover": self.has("hover"),
             "visible": visible,
-            "hidden": if self.whole { !visible } else { actual.as_deref() == Some(&[]) },
+            "hidden": alpha==Some(0) || if self.whole { !visible } else { actual.as_deref() == Some(&[]) },
+            "alpha": alpha,
             "top": top(self.hwnd),
             "taskbar": tab,
-            "taskbarWanted": tab && (!self.whole || visible),
+            "toolWindow": tool,
+            "taskbarWanted": tab && !tool && (!self.whole || visible),
             "assume": self.assume,
             "regionReadable": actual.is_some(),
             "defaultFrame": self.default_frame,

@@ -1,16 +1,22 @@
 //! Native owner draw. No per-frame painting or CPU capture.
 use super::*;
+pub(in crate::ui) mod controls;
+mod preview;
+pub(super) use preview::{Preview, Scene};
 use windows_sys::Win32::{
     Graphics::Dwm::*,
     UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED},
 };
-const INK: u32 = 0x36291a;
+const INK: u32 = 0x382717;
+const LINE: u32 = 0xeee9e2;
+const GREEN: u32 = 0x567809;
+const SEAFOAM: u32 = 0xeff9e0;
 const MUTED: u32 = 0x847565;
-const TEAL: u32 = 0x716d00;
+const TEAL: u32 = 0x706b00;
 const SOFT: u32 = 0xf8f6f4;
 const WHITE: u32 = 0xffffff;
-const MINT: u32 = 0xeeeade;
-const DARK: u32 = 0x392d21;
+const MINT: u32 = 0xf4f6e5;
+const DARK: u32 = 0x362718;
 const fn rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
     RECT {
         left,
@@ -30,6 +36,8 @@ fn round(dc: HDC, r: RECT, radius: i32, color: u32) {
     }
 }
 fn text(dc: HDC, mut r: RECT, s: &str, pt: i32, bold: bool, color: u32, center: bool) {
+    let symbol =
+        s.starts_with(|c: char| ('\u{e000}'..='\u{f8ff}').contains(&c)) && s.chars().count() == 1;
     // SAFETY: temporary font is deselected before deletion.
     unsafe {
         let font = CreateFontW(
@@ -46,7 +54,11 @@ fn text(dc: HDC, mut r: RECT, s: &str, pt: i32, bold: bool, color: u32, center: 
             0,
             5,
             0,
-            windows_sys::w!("Microsoft YaHei UI"),
+            if symbol {
+                windows_sys::w!("Segoe MDL2 Assets")
+            } else {
+                windows_sys::w!("Microsoft YaHei UI")
+            },
         );
         let old = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as i32);
@@ -67,6 +79,47 @@ fn text(dc: HDC, mut r: RECT, s: &str, pt: i32, bold: bool, color: u32, center: 
     }
 }
 
+fn chip(dc: HDC, r: RECT, scale_by: i32, state: catalog::State) {
+    use catalog::State;
+    let px = |n| scale(n, scale_by);
+    let (bg, fg, dot) = match state {
+        State::Active => (SEAFOAM, GREEN, 0x67a00c),
+        State::Error => (0xeeeeff, 0x3246bf, 0x3246bf),
+        State::Managed => (0xfcefe5, 0x93572f, 0xbb7b4c),
+        State::Available => (SOFT, MUTED, 0xafa89e),
+    };
+    let h = r.bottom - r.top;
+    round(dc, r, h, bg);
+    let d = px(6);
+    round(dc, rect(r.left + px(9), r.top + (h - d) / 2, d, d), d, dot);
+    let label = rect(r.left + px(16), r.top, r.right - r.left - px(21), h);
+    text(
+        dc,
+        label,
+        &state.label(),
+        px(if h > px(25) { 14 } else { 12 }),
+        true,
+        fg,
+        true,
+    );
+}
+
+// Request one leave notification on entry, not a timer or a paint per move.
+pub(super) fn hover(owner: HWND, m: &MSG) {
+    use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+    if !matches!(m.message, WM_MOUSEMOVE | WM_MOUSELEAVE) {
+        return;
+    }
+    let h = m.hwnd;
+    // SAFETY: inspect only messages for our own panel buttons.
+    unsafe {
+        if GetParent(h) == owner
+            && matches!(GetDlgCtrlID(h), 10 | 12..=18 | 20 | 22..=26 | 28..=38 | 50 | 51)
+        {
+            controls::track(h, m.message == WM_MOUSEMOVE);
+        }
+    }
+}
 pub(in crate::ui) fn row(d: &DRAWITEMSTRUCT) {
     if d.itemID == u32::MAX {
         return;
@@ -103,25 +156,37 @@ pub(in crate::ui) fn row(d: &DRAWITEMSTRUCT) {
         if icon.is_null() {
             icon = GetClassLongPtrW(hwnd, GCLP_HICON) as HICON;
         }
-        if icon.is_null() {
-            icon = LoadIconW(null_mut(), IDI_APPLICATION);
+        let tile = rect(r.left + px(11), r.top + px(11), px(36), px(36));
+        round(dc, tile, px(15), if selected { WHITE } else { SOFT });
+        if !icon.is_null() {
+            DrawIconEx(
+                dc,
+                tile.left + px(7),
+                tile.top + px(7),
+                icon,
+                px(22),
+                px(22),
+                0,
+                null_mut(),
+                DI_NORMAL,
+            );
+        } else {
+            text(
+                dc,
+                tile,
+                "\u{e7c4}",
+                px(18),
+                false,
+                if selected { TEAL } else { MUTED },
+                true,
+            );
         }
-        DrawIconEx(
-            dc,
-            r.left + px(16),
-            r.top + px(16),
-            icon,
-            px(26),
-            px(26),
-            0,
-            null_mut(),
-            DI_NORMAL,
-        );
-        let x = r.left + px(54);
-        let w = r.right - x - px(28);
+        let x = r.left + px(57);
+        let w = r.right - x - px(10);
+        let reserve = if state.is_empty() { 0 } else { px(94) };
         text(
             dc,
-            rect(x, r.top + px(5), w, px(25)),
+            rect(x, r.top + px(5), w - reserve, px(25)),
             title,
             px(15),
             true,
@@ -138,15 +203,16 @@ pub(in crate::ui) fn row(d: &DRAWITEMSTRUCT) {
             false,
         );
         if !state.is_empty() {
-            round(
+            let badge = match state {
+                "run" => catalog::State::Active,
+                "error" => catalog::State::Error,
+                _ => catalog::State::Managed,
+            };
+            chip(
                 dc,
-                rect(r.right - px(20), r.top + px(23), px(9), px(9)),
-                px(9),
-                match state {
-                    "run" => TEAL,
-                    "error" => 0x3246bf,
-                    _ => 0xafa89e,
-                },
+                rect(r.right - px(96), r.top + px(7), px(86), px(22)),
+                GetDpiForWindow(h) as i32,
+                badge,
             );
         }
         if d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0 && !selected {
@@ -155,6 +221,70 @@ pub(in crate::ui) fn row(d: &DRAWITEMSTRUCT) {
         RestoreDC(dc, save);
     }
 }
+fn exclude_child(dc: HDC, h: HWND, id: i32) {
+    // SAFETY: both children belong to the same form and the caller saved
+    // the paint DC. Protect the editable surface during PrintWindow too.
+    unsafe {
+        let child = GetDlgItem(GetParent(h), id);
+        let mut bounds = RECT::default();
+        GetWindowRect(child, &mut bounds);
+        MapWindowPoints(null_mut(), h, (&raw mut bounds).cast(), 2);
+        ExcludeClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+    }
+}
+fn input_frame(dc: HDC, mut r: RECT, radius: i32) {
+    round(dc, r, radius, LINE);
+    // SAFETY: the rectangle is a local copy.
+    unsafe {
+        InflateRect(&mut r, -1, -1);
+    }
+    round(dc, r, radius, SOFT);
+}
+pub(in crate::ui) fn dialog(d: &DRAWITEMSTRUCT) {
+    // SAFETY: WM_DRAWITEM confines the DC and all child handles to this call.
+    unsafe {
+        let dc = d.hDC;
+        let saved = SaveDC(dc);
+        let mut r = d.rcItem;
+        let h = d.hwndItem;
+        let px = |x| scale(x, GetDpiForWindow(h) as i32);
+        let caption = caption(h);
+        if d.CtlID as i32 >= options::INPUT_FRAME {
+            exclude_child(dc, h, d.CtlID as i32 - options::INPUT_FRAME);
+        }
+        FillRect(dc, &r, GetStockObject(WHITE_BRUSH));
+        match d.CtlID {
+            99 => text(dc, r, &caption, px(13), false, MUTED, false),
+            200..=203 => text(dc, r, &caption, px(17), true, INK, false),
+            210..=211 => round(dc, r, 0, LINE),
+            id if id as i32 >= options::INPUT_FRAME => input_frame(dc, r, px(14)),
+            id => {
+                let accent = !GetPropW(h, windows_sys::w!("Accent")).is_null();
+                let (bg, fg) = if d.itemState & ODS_DISABLED != 0 {
+                    (SOFT, 0xafa89e)
+                } else if d.itemState & ODS_SELECTED != 0 {
+                    (MINT, TEAL)
+                } else if accent {
+                    (TEAL, WHITE)
+                } else if id == 3 {
+                    (0xf6f5ff, 0x3440b8)
+                } else if (20..=23).contains(&id) {
+                    (WHITE, MUTED)
+                } else {
+                    (SOFT, INK)
+                };
+                round(dc, r, px(12), bg);
+                text(dc, r, &caption, px(14), accent, fg, true);
+                if d.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
+                    InflateRect(&mut r, -px(3), -px(3));
+                    DrawFocusRect(dc, &r);
+                }
+            }
+        }
+        RestoreDC(dc, saved);
+    }
+}
+
 pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
     // SAFETY: invoked synchronously for controls of the live manager only.
     unsafe {
@@ -165,14 +295,11 @@ pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
         let px = |x| scale(x, GetDpiForWindow(h) as i32);
         let mut r = d.rcItem;
         let id = d.CtlID as i32;
-        if id == 80 || id == 81 {
-            // Do not cover the native editable surface when the recessed
-            // background is repainted (including PrintWindow).
-            let edit = GetDlgItem(GetParent(h), if id == 80 { 9 } else { 52 });
-            let mut bounds = RECT::default();
-            GetWindowRect(edit, &mut bounds);
-            MapWindowPoints(null_mut(), h, (&raw mut bounds).cast(), 2);
-            ExcludeClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+        if (80..=82).contains(&id) {
+            exclude_child(dc, h, if id == 80 { 9 } else { id - 29 });
+            if id == 80 {
+                exclude_child(dc, h, 35);
+            }
         }
         FillRect(dc, &r, GetStockObject(WHITE_BRUSH));
         match id {
@@ -182,26 +309,56 @@ pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
                 r.left += px(39);
                 text(dc, r, "Ghost A2", px(21), true, INK, false);
             }
-            71 => text(dc, r, &s, px(19), true, INK, false),
-            72 => {
-                round(dc, r, px(18), DARK);
-                text(dc, r, &s, px(14), false, 0xc9bfb1, true);
+            71 => text(dc, r, &s, px(22), true, INK, false),
+            72 => preview::draw(dc, r, h, &s),
+            85 => {
+                let state = if !GetPropW(h, windows_sys::w!("Picked")).is_null() {
+                    catalog::State::Active
+                } else if s == t!("state_error") {
+                    catalog::State::Error
+                } else if s == t!("state_idle") {
+                    catalog::State::Managed
+                } else {
+                    catalog::State::Available
+                };
+                chip(dc, r, GetDpiForWindow(h) as i32, state);
             }
-            73..=78 => text(
+            78 => {
+                let mid = r.right / 2;
+                let disc = rect(mid - px(30), px(12), px(60), px(60));
+                round(dc, disc, px(60), MINT);
+                text(dc, disc, "\u{e721}", px(25), false, TEAL, true);
+                text(
+                    dc,
+                    rect(0, px(82), r.right, px(35)),
+                    &s,
+                    px(18),
+                    true,
+                    INK,
+                    true,
+                );
+            }
+            73..=77 | 83 | 84 => text(
                 dc,
                 r,
                 &s,
-                px(if id == 73 { 16 } else { 14 }),
+                px(if id == 73 {
+                    17
+                } else if id == 77 {
+                    13
+                } else {
+                    14
+                }),
                 id == 73,
                 match id {
                     76 => 0x294db1,
-                    77 => TEAL,
+                    77 => MUTED,
                     73 => INK,
                     _ => MUTED,
                 },
                 false,
             ),
-            79 => round(dc, r, 0, 0xeeeae5),
+            79 | 86..=88 => round(dc, r, 0, LINE),
             120..=128 => match (id - 120) % 3 {
                 0 => {
                     round(dc, r, px(14), MINT);
@@ -210,47 +367,177 @@ pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
                 1 => text(dc, r, &s, px(17), true, INK, false),
                 _ => text(dc, r, &s, px(15), false, 0x695642, false),
             },
-            80 | 81 => {
-                round(dc, r, px(16), SOFT);
+            80..=82 => {
+                input_frame(dc, r, px(14));
                 if id == 80 {
                     text(
                         dc,
-                        rect(px(12), 0, px(40), r.bottom),
+                        rect(px(11), 0, px(21), r.bottom),
+                        "\u{e721}",
+                        px(15),
+                        false,
+                        MUTED,
+                        true,
+                    );
+                    text(
+                        dc,
+                        rect(px(36), 0, px(35), r.bottom),
                         &t!("search"),
-                        px(14),
+                        px(13),
                         false,
                         MUTED,
                         false,
                     );
-                    round(dc, rect(px(52), px(10), px(1), px(18)), 0, 0xe4ddd5);
                 }
             }
-            _ => {
-                let accent = !GetPropW(h, windows_sys::w!("Accent")).is_null();
-                let pressed = d.itemState & ODS_SELECTED != 0;
-                let (bg, fg) = if d.itemState & ODS_DISABLED != 0 {
-                    (SOFT, 0xb3a99f)
-                } else if accent {
-                    (if pressed { 0x585300 } else { TEAL }, WHITE)
-                } else if !GetPropW(h, windows_sys::w!("Picked")).is_null() {
-                    (MINT, TEAL)
-                } else if pressed {
-                    (0xe5dfd9, INK)
-                } else if id == 18 {
-                    (0xf2f2fd, 0x3844b9)
-                } else {
-                    (SOFT, INK)
-                };
-                round(dc, r, px(14), bg);
+            32 | 33 => {
+                let active = !GetPropW(h, windows_sys::w!("Picked")).is_null();
+                let hot = !GetPropW(h, windows_sys::w!("Hot")).is_null();
+                if hot {
+                    round(dc, r, px(10), SOFT);
+                }
                 text(
                     dc,
                     r,
                     &s,
-                    px(if (22..=27).contains(&id) { 14 } else { 15 }),
-                    accent,
-                    fg,
+                    px(14),
+                    active,
+                    if active { TEAL } else { MUTED },
                     true,
                 );
+                if active {
+                    round(
+                        dc,
+                        rect(px(6), r.bottom - px(3), r.right - px(12), px(3)),
+                        px(3),
+                        TEAL,
+                    );
+                }
+            }
+            35 => {
+                round(dc, r, 0, SOFT);
+                let clear = !GetPropW(h, windows_sys::w!("Picked")).is_null();
+                let mut key = r;
+                InflateRect(&mut key, -px(2), -px(2));
+                round(dc, key, px(8), if clear { MINT } else { WHITE });
+                text(
+                    dc,
+                    key,
+                    &s,
+                    px(12),
+                    clear,
+                    if clear { TEAL } else { MUTED },
+                    true,
+                );
+            }
+            _ => {
+                let accent = !GetPropW(h, windows_sys::w!("Accent")).is_null();
+                let pressed = d.itemState & ODS_SELECTED != 0;
+                let active = !GetPropW(h, windows_sys::w!("Picked")).is_null();
+                let hot = !GetPropW(h, windows_sys::w!("Hot")).is_null();
+                let quiet = matches!(id, 12..=14 | 17 | 29 | 30 | 34);
+                let (bg, fg) = if d.itemState & ODS_DISABLED != 0 {
+                    (SOFT, 0xaba090)
+                } else if accent {
+                    (
+                        if pressed {
+                            0x534400
+                        } else if hot {
+                            0x827b02
+                        } else {
+                            TEAL
+                        },
+                        WHITE,
+                    )
+                } else if pressed {
+                    (0xe5dfd9, INK)
+                } else if id == 18 {
+                    (if hot { 0xe8e6ff } else { 0xf6f5ff }, 0x3440b8)
+                } else if active {
+                    (MINT, TEAL)
+                } else if hot {
+                    (0xf3f0ed, INK)
+                } else if quiet {
+                    (WHITE, if id == 30 { TEAL } else { MUTED })
+                } else {
+                    (SOFT, INK)
+                };
+                let mode = matches!(id, 37 | 38 | 50 | 51);
+                let outlined = matches!(id, 16 | 20 | 28) || mode;
+                if outlined {
+                    round(dc, r, px(14), if active || hot { TEAL } else { 0xe7dfd6 });
+                    InflateRect(&mut r, -1, -1);
+                }
+                round(
+                    dc,
+                    r,
+                    px(13),
+                    if outlined && bg == SOFT { WHITE } else { bg },
+                );
+                let glyph = match id {
+                    10 => "\u{e713}",
+                    12 => "\u{e72c}",
+                    13 => "\u{e7ef}",
+                    14 => "\u{e897}",
+                    17 => "\u{e89f}",
+                    22 => "\u{e890}",
+                    23 => "\u{e718}",
+                    24 => "\u{e7c4}",
+                    25 => "\u{ece9}",
+                    26 | 28 => "\u{e7a8}",
+                    29 => "\u{e774}",
+                    30 => "\u{e90f}",
+                    31 => "\u{e71d}",
+                    34 => "\u{e8cb}",
+                    37 => "\u{e9a6}",
+                    38 => "\u{e8a3}",
+                    _ => "",
+                };
+                let size = if matches!(id, 12..=14 | 22..=26 | 34 | 37 | 38) {
+                    13
+                } else if accent || mode {
+                    15
+                } else {
+                    14
+                };
+                let mut centered = true;
+                if !glyph.is_empty() {
+                    let left = px(match id {
+                        10 | 31 => 22,
+                        29 => 12,
+                        13 => 4,
+                        37 | 38 => 8,
+                        28 => 64,
+                        30 => 11,
+                        34 => 6,
+                        17 => 26,
+                        _ => 8,
+                    });
+                    text(
+                        dc,
+                        rect(left, 0, px(18), r.bottom),
+                        glyph,
+                        px(14),
+                        false,
+                        fg,
+                        true,
+                    );
+                    r.left = left + px(23);
+                    centered = false;
+                }
+                if matches!(id, 29 | 34) {
+                    text(
+                        dc,
+                        rect(r.right - px(20), 0, px(16), r.bottom),
+                        "\u{e70d}",
+                        px(10),
+                        false,
+                        MUTED,
+                        true,
+                    );
+                    r.right -= px(21);
+                }
+                text(dc, r, &s, px(size), accent || active, fg, centered);
                 if d.itemState & ODS_FOCUS != 0 && d.itemState & ODS_NOFOCUSRECT == 0 {
                     InflateRect(&mut r, -px(4), -px(4));
                     DrawFocusRect(dc, &r);
@@ -258,51 +545,5 @@ pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
             }
         }
         RestoreDC(dc, save);
-    }
-}
-
-pub(super) struct Preview(isize);
-impl Drop for Preview {
-    fn drop(&mut self) {
-        // SAFETY: unique registration, dropped before its destination.
-        unsafe {
-            DwmUnregisterThumbnail(self.0);
-        }
-    }
-}
-impl Preview {
-    pub fn open(f: &Form, h: HWND, height: i32, crop: Option<Rect>) -> Option<Self> {
-        // SAFETY: the destination belongs to this process. DWM keeps
-        // composition on the GPU and handles source closure.
-        unsafe {
-            let mut t = 0;
-            if DwmRegisterThumbnail(f.h, h, &mut t) < 0 {
-                return None;
-            }
-            let thumb = Self(t);
-            let mut size = SIZE::default();
-            if DwmQueryThumbnailSourceSize(t, &mut size) < 0 || size.cx <= 0 || size.cy <= 0 {
-                return None;
-            }
-            let px = |n| scale(n, GetDpiForWindow(f.h) as i32);
-            let mut props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY,
-                opacity: 255,
-                fVisible: 1,
-                ..Default::default()
-            };
-            if let Some(r) = crop {
-                props.dwFlags |= DWM_TNP_RECTSOURCE;
-                props.rcSource = rect(r.x, r.y, r.w, r.h);
-                size.cx = r.w;
-                size.cy = r.h;
-            }
-            let ratio =
-                (px(458) as f64 / size.cx as f64).min(px(height - 16) as f64 / size.cy as f64);
-            let w = (ratio * size.cx as f64).round().max(1.) as i32;
-            let h = (ratio * size.cy as f64).round().max(1.) as i32;
-            props.rcDestination = rect(px(598) - w / 2, px(63 + height / 2) - h / 2, w, h);
-            (DwmUpdateThumbnailProperties(t, &props) >= 0).then_some(thumb)
-        }
     }
 }

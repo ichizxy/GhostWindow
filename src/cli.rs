@@ -75,6 +75,12 @@ pub fn dispatch(args: &[String]) -> Res<Option<Value>> {
             .collect::<Vec<_>>();
         return Ok(Some(Value::Array(rows)));
     }
+    if args == ["--tray-icon"] {
+        return Ok(Some(json!({"transparentTray":keys::tray_icon(None)?})));
+    }
+    if args == ["--profiles"] {
+        return Ok(Some(json!(crate::profiles::load()?)));
+    }
     if args == ["--language"] {
         return Ok(Some(i18n::status()));
     }
@@ -140,7 +146,7 @@ pub fn dispatch(args: &[String]) -> Res<Option<Value>> {
             a.identity(true)?;
             let mut rule = ipc::rule(&a)?;
             rule.edit(&args[2..])?;
-            ipc::request(&a, ipc::SET_RULE, rule.packed()?)?;
+            ipc::set_rule(&a, &rule)?;
             return snapshot(&a, false).map(Some);
         }
         ("--set" | "--move", 4) => {
@@ -177,6 +183,18 @@ pub fn dispatch(args: &[String]) -> Res<Option<Value>> {
         return Ok(None);
     }
     match (cmd, n) {
+        ("--tray-icon", 2) => {
+            let on = match args[1].as_str() {
+                "transparent" => true,
+                "normal" => false,
+                _ => return Err("usage".into()),
+            };
+            Ok(Some(json!({"transparentTray":keys::tray_icon(Some(on))?})))
+        }
+        ("--profile", 3..) => Ok(Some(json!(crate::profiles::configure(
+            &args[1],
+            &args[2..]
+        )?))),
         ("--language", 2) => {
             i18n::set(&args[1])?;
             Ok(Some(i18n::status()))

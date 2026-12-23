@@ -17,7 +17,7 @@ fn cmd(usage: &'static str, description: std::borrow::Cow<'static, str>) -> Comm
         blocking: false,
     }
 }
-fn commands() -> [Command; 17] {
+fn commands() -> [Command; 20] {
     [
         cmd("--help | -h [--json]", t!("help_usage")),
         cmd("--windows [PID]", t!("help_windows")),
@@ -29,7 +29,7 @@ fn commands() -> [Command; 17] {
         cmd("--sessions [--titles]", t!("help_sessions")),
         cmd("--status [TOKEN | --brief]", t!("help_status")),
         cmd(
-            "--rule TOKEN mode=hover|hold [hoverMs=N] [hold=KEY] [holdMs=N]",
+            "--rule TOKEN [mode=hover|hold] [revealMs=N] [hoverMs=N] [hold=KEY] [holdMs=N] [marginPx=N] [opacity=N] [strategy=native|alpha] [latch=on|off] [hideSwitcher=on|off]",
             t!("help_rule"),
         ),
         cmd(
@@ -38,12 +38,15 @@ fn commands() -> [Command; 17] {
         ),
         cmd("--move TOKEN X Y", t!("help_move")),
         cmd("--release TOKEN", t!("help_release")),
-        cmd(
-            "--settings [default | mode=hover|hold hoverMs=N hold=KEY holdMs=N]",
-            t!("help_settings"),
-        ),
+        cmd("--settings [default | KEY=VALUE ...]", t!("help_settings")),
         cmd("--keys [default | ACTION=KEY ...]", t!("help_keys")),
         cmd("--language [LOCALE]", t!("help_language")),
+        cmd("--tray-icon [normal|transparent]", t!("help_tray_icon")),
+        cmd("--profiles", t!("help_profiles")),
+        cmd(
+            "--profile EXE_PATH remove | --profile EXE_PATH [auto=on|off] [KEY=VALUE ...]",
+            t!("help_profile"),
+        ),
         cmd("--recover", t!("help_recover")),
         Command {
             blocking: true,
@@ -87,7 +90,7 @@ fn text() -> String {
             0 => out.push_str(&t!("help_find")),
             4 => out.push_str(&t!("help_control")),
             10 => out.push_str(&t!("help_config")),
-            14 => out.push_str(&t!("help_blocking")),
+            17 => out.push_str(&t!("help_blocking")),
             _ => (),
         }
         let _ = writeln!(out, "  {}\n      {}", c.usage, c.description);

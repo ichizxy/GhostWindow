@@ -24,7 +24,7 @@ $exe = '.\release\GhostA2.exe'
 
 ## 语言与版本
 
-面板右上角可以即时切换。命令行不带参数时查询当前语言和可用列表；写入前退出主控。设置保存在 `runtime/A2/language.txt`，不修改键位或恢复记录。
+面板左下角可以即时切换。命令行不带参数时查询当前语言和可用列表；写入前退出主控。设置保存在 `runtime/A2/language.txt`，不修改键位或恢复记录。
 
 ~~~powershell
 & $exe --language | ConvertFrom-Json
@@ -61,7 +61,7 @@ A2 --status $t
 **启用鼠标移入**。`--rule` 可只改部分字段。修改暂停中的规则不会启用它，修改运行中的规则则继续运行。延时范围是 0–60000 毫秒。
 
 ~~~powershell
-A2 --rule $t mode=hover hoverMs=300
+A2 --rule $t mode=hover revealMs=150 hoverMs=300 marginPx=6
 A2 --set $t hover on
 A2 --status $t
 ~~~
@@ -104,12 +104,54 @@ A2 --sessions
 | 字段 | 如何判断 |
 |---|---|
 | `rule` / `settings` / `hover` / `hold` | 面板中该窗口的规则（未就绪可为 null）/ 磁盘默认设置 / 两种模式是否实际启用 |
-| `hidden` / `visible` | 前者表示整窗或选区已隐藏，后者是系统可见标记。局部隐藏时后者可能仍为 true |
+| `hidden` / `visible` | 前者表示整窗或选区已隐藏，后者是系统可见标记。局部或全透明隐藏时后者可能仍为 true |
+| `alpha` | 实测分层窗口不透明度 0–255（0 全透明，255 不透明）。未设或不可读为 null，不是 `rule.opacity` 百分比 |
 | `bounds` / `box` | 窗口外框 / 实际感应范围 |
 | `wasMaximized` / `maximized` | 接管时 / 当前是否最大化 |
+| `toolWindow` | 实测工具窗口样式已设置且强制任务栏样式已清除。与 `rule.hideSwitcher`（用户请求）分开；不代表已读取 Explorer 的界面 |
 | `taskbarWanted` / `tray` | 请求显示任务栏按钮的目标状态 / Shell 能否定位托盘图标（含折叠区，工具条未就绪时为 null） |
 | `nc` / `ncActive` / `defaultFrame` | 接管前的外框绘制状态 / 当前值（1 启用、0 停用、null 不可读）/ 是否同意去框 |
 | `activeKeys` / `pending` | 当前生效的键位 / 是否有接管记录。记录存在不代表主控存活 |
+
+## 规则字段与应用匹配
+
+`--rule TOKEN` 只改本次接管；`--settings` 写全局默认；`--profile` 写指定程序的规则。三者共用以下字段。
+
+| 字段 | 取值与默认值 |
+|---|---|
+| `mode`、`hold` | `hover`（默认）或 `hold`。按住键默认 `Ctrl+Alt+F9`；鼠标中键用 `MButton`，侧键用 `XButton1`、`XButton2`，均不拦截原按键 |
+| `revealMs`、`hoverMs`、`holdMs` | 连续移入显示、移出隐藏、松开隐藏的毫秒数，各为 0–60000，默认依次为 0、300、0 |
+| `marginPx` | 0–100 物理像素，默认 0。仅延展已经进入的可见区域的移出边界 |
+| `opacity` | 显示时的不透明度百分比，10–100，默认 100 |
+| `strategy` | `native`（默认，整窗隐藏或裁剪遮罩）、`alpha`（全透明，不改变系统可见标记） |
+| `latch` | `on` / `off`（默认）。开启后悬停不能唤出已隐藏窗口；`--set TOKEN show on` 停止自动模式并显示 |
+| `hideSwitcher` | `on` / `off`（默认）。同时隐藏目标的 Alt+Tab、任务视图和任务栏入口。与透明度、当前显隐无关。开启时 `--set TOKEN taskbar` 返回 `switcher_hidden` |
+
+退出主控后写应用规则，`--profiles` 随时可查。命令返回保存的列表，含本地程序完整路径。下面的写入示例**仅预填**，不会打开应用或接管窗口。
+
+~~~powershell
+$app = Read-Host '输入已核对的程序完整路径（含 .exe）'
+A2 --profile $app auto=off mode=hover revealMs=150 hoverMs=300 opacity=85
+A2 --profiles
+~~~
+
+新规则从全局默认值复制，后续只更新传入字段。仅在明确获准时执行 `A2 --profile $app auto=on`。面板启动和运行期间将自动接管符合条件的匹配整窗并启用规则，不自动还原最小化窗口。手动解除后本次面板会话跳过该窗口。用 `auto=off` 退回预填，或 `A2 --profile $app remove` 删除。规则保存在 `runtime/A2/profiles.json`；仅面板按路径匹配，单窗工具条使用全局默认。
+
+## 切换列表和托盘图标
+
+~~~powershell
+A2 --rule $t hideSwitcher=on
+A2 --status $t | Select-Object rule,toolWindow,taskbarWanted,visible,hidden
+A2 --rule $t hideSwitcher=off
+~~~
+
+托盘图标是全局选项。主控运行时用托盘右键菜单或「默认设置」切换。退出后可用命令行设置，保存在 `keys.json` 的 `transparentTray`，不影响窗口或应用规则。
+
+~~~powershell
+A2 --tray-icon              # 只查偏好，运行期间也可查
+A2 --tray-icon transparent  # 透明，保留通知区域交互
+A2 --tray-icon normal       # 恢复普通图标
+~~~
 
 ## 默认设置与快捷键
 
@@ -131,6 +173,7 @@ A2 --sessions
 | `identity`、`token`、`multiple_sessions` | 重新核对 `--sessions`，必要时重新枚举候选，不复用失效身份 |
 | `busy`、`pending`、`panel_timeout`、`panel_unavailable` | 先查 `--sessions`，核对程序目录和主控状态，不关闭其他实例 |
 | `rule_conflict`、`hotkey_duplicate`、`hotkey_unavailable` | 核对按键冲突；快捷键错误可包含 `action`、`key`、`other` |
-| `invalid_mode`、`invalid_delay`、`crop_range` | 检查模式、毫秒数和选区范围 |
+| `invalid_mode`、`invalid_delay`、`invalid_margin`、`invalid_opacity`、`invalid_strategy`、`crop_range` | 检查规则字段取值和选区范围 |
+| `profile_path`、`profile_missing`、`profile_config`、`profile_save` | 检查完整路径、已保存的规则、文件内容及写权限。读取异常时不会覆盖原文件 |
 
 恢复不是单窗解除。仅当主控退出且仍有遗留记录时，在原目录、原权限下按[恢复步骤](../README.md#使用边界与恢复)运行 `--recover`。程序逐一尝试恢复，失败记录保留。

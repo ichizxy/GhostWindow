@@ -13,7 +13,15 @@ pub const NAMES: [&str; 6] = ["show", "hover", "pin", "taskbar", "toolbar", "rel
 pub const HOLD: &str = "hold";
 // Single keys are observed, not registered: reserving a bare key globally
 // would swallow normal typing, and modifiers are not hotkeys by themselves.
-const SPECIAL_KEYS: [(i32, &str); 4] = [(16, "Shift"), (17, "Ctrl"), (18, "Alt"), (32, "Space")];
+const SPECIAL_KEYS: [(i32, &str); 7] = [
+    (4, "MButton"),
+    (5, "XButton1"),
+    (6, "XButton2"),
+    (16, "Shift"),
+    (17, "Ctrl"),
+    (18, "Alt"),
+    (32, "Space"),
+];
 fn single(id: i32) -> bool {
     (1..=255).contains(&id)
 }
@@ -24,6 +32,18 @@ pub enum Mode {
     Hold,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Strategy {
+    #[default]
+    Native,
+    Alpha,
+}
+
+fn opaque() -> u8 {
+    100
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Preferences {
@@ -31,6 +51,18 @@ pub struct Preferences {
     pub hold: String,
     pub hover_ms: u32,
     pub hold_ms: u32,
+    #[serde(default)]
+    pub reveal_ms: u32,
+    #[serde(default)]
+    pub margin_px: u8,
+    #[serde(default = "opaque")]
+    pub opacity: u8,
+    #[serde(default)]
+    pub strategy: Strategy,
+    #[serde(default)]
+    pub latch: bool,
+    #[serde(default)]
+    pub hide_switcher: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -39,24 +71,63 @@ impl Default for Preferences {
             hold: "Ctrl+Alt+F9".into(),
             hover_ms: 300,
             hold_ms: 0,
+            reveal_ms: 0,
+            margin_px: 0,
+            opacity: 100,
+            strategy: Strategy::Native,
+            latch: false,
+            hide_switcher: false,
         }
     }
 }
 impl Preferences {
+    pub fn validate(&self) -> Res {
+        parse(HOLD, &self.hold)?;
+        if [self.reveal_ms, self.hover_ms, self.hold_ms]
+            .into_iter()
+            .any(|ms| ms > 60000)
+        {
+            return Err(error("invalid_delay", "", "", None));
+        }
+        crate::check(self.margin_px <= 100, "invalid_margin")?;
+        crate::check((10..=100).contains(&self.opacity), "invalid_opacity")
+    }
+
+    // Extended rule word: 16 bits reveal, 7 margin, 7 opacity, 1 strategy, 1 latch.
+    // Opacity is never zero, so zero still denotes a legacy sender.
+    pub fn options(&self) -> u32 {
+        self.reveal_ms
+            | (u32::from(self.margin_px) << 16)
+            | (u32::from(self.opacity) << 23)
+            | (u32::from(self.strategy == Strategy::Alpha) << 30)
+            | (u32::from(self.latch) << 31)
+    }
+    pub fn with_options(mut self, word: u32) -> Res<Self> {
+        self.reveal_ms = word & 65535;
+        self.margin_px = ((word >> 16) & 127) as u8;
+        self.opacity = ((word >> 23) & 127) as u8;
+        self.strategy = if word & (1 << 30) != 0 {
+            Strategy::Alpha
+        } else {
+            Strategy::Native
+        };
+        self.latch = word >> 31 != 0;
+        self.validate()?;
+        Ok(self)
+    }
     pub fn packed(&self) -> Res<isize> {
+        self.validate()?;
         let key = parse(HOLD, &self.hold)? as isize;
-        crate::check(
-            self.hover_ms <= 60000 && self.hold_ms <= 60000,
-            "invalid_delay",
-        )?;
         Ok(self.hover_ms as isize
             | (self.hold_ms as isize) << 16
             | key << 32
-            | ((self.mode == Mode::Hold) as isize) << 48)
+            | ((self.mode == Mode::Hold) as isize) << 48
+            | (self.hide_switcher as isize) << 49)
     }
     pub fn unpack(bits: isize) -> Res<Self> {
         let p = Self {
-            mode: if bits >> 48 == 1 {
+            hide_switcher: bits & (1 << 49) != 0,
+            mode: if bits & (1 << 48) != 0 {
                 Mode::Hold
             } else {
                 Mode::Hover
@@ -64,6 +135,7 @@ impl Preferences {
             hold: format(((bits >> 32) & 65535) as i32),
             hover_ms: (bits & 65535) as u32,
             hold_ms: ((bits >> 16) & 65535) as u32,
+            ..Self::default()
         };
         crate::check(p.packed()? == bits, "invalid_rule")?;
         Ok(p)
@@ -83,11 +155,30 @@ impl Preferences {
                 }
                 "hold" => self.hold = format(parse(HOLD, key)?),
                 "hoverMs" => self.hover_ms = delay(key)?,
+                "revealMs" => self.reveal_ms = delay(key)?,
+                "marginPx" => self.margin_px = key.parse().map_err(|_| "invalid_margin")?,
+                "opacity" => self.opacity = key.parse().map_err(|_| "invalid_opacity")?,
+                "strategy" => {
+                    self.strategy = match key {
+                        "native" => Strategy::Native,
+                        "alpha" => Strategy::Alpha,
+                        _ => return Err("invalid_strategy".into()),
+                    }
+                }
+                "latch" => self.latch = switch(key)?,
+                "hideSwitcher" => self.hide_switcher = switch(key)?,
                 "holdMs" => self.hold_ms = delay(key)?,
                 _ => return Err("usage".into()),
             }
         }
-        Ok(())
+        self.validate()
+    }
+}
+pub fn switch(value: &str) -> Res<bool> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("usage".into()),
     }
 }
 pub fn delay(text: &str) -> Res<u32> {
@@ -101,12 +192,15 @@ pub fn delay(text: &str) -> Res<u32> {
 pub struct Config {
     pub bindings: Map,
     pub settings: Preferences,
+    #[serde(default, rename = "transparentTray")]
+    pub transparent_tray: bool,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             bindings: defaults(),
             settings: Preferences::default(),
+            transparent_tray: false,
         }
     }
 }
@@ -114,9 +208,7 @@ impl Config {
     fn validate(&self) -> Res<Bindings> {
         let mut ids = validate(&self.bindings)?;
         let s = &self.settings;
-        if s.hover_ms > 60_000 || s.hold_ms > 60_000 {
-            return Err(error("invalid_delay", "", "", None));
-        }
+        s.validate()?;
         let id = parse(HOLD, &s.hold)?;
         if s.mode == Mode::Hold
             && let Some(other) = ids.insert(id, HOLD)
@@ -129,6 +221,7 @@ impl Config {
         Self {
             bindings: describe(ids),
             settings: self.settings.clone(),
+            transparent_tray: self.transparent_tray,
         }
     }
 }
@@ -168,6 +261,8 @@ pub fn detail(err: &str) -> String {
         "hotkey_invalid" => t!("key_hint").into_owned(),
         "hotkey_save" => return t!("save_error").into_owned(),
         "invalid_delay" => return t!("delay_error").into_owned(),
+        "invalid_margin" => return t!("margin_error").into_owned(),
+        "invalid_opacity" => return t!("opacity_error").into_owned(),
         _ => return t!("config_error").into_owned(),
     };
     t!(
@@ -323,6 +418,14 @@ pub fn load() -> Res<Config> {
 }
 fn write(map: &Config) -> std::io::Result<()> {
     crate::runtime::write_preference("keys.json", &serde_json::to_vec(map)?)
+}
+pub fn tray_icon(transparent: Option<bool>) -> Res<bool> {
+    let mut cfg = load()?;
+    if let Some(on) = transparent {
+        cfg.transparent_tray = on;
+        write(&cfg).map_err(|_| error("hotkey_save", "", "", None))?;
+    }
+    Ok(cfg.transparent_tray)
 }
 pub fn configure(args: &[String], settings: bool) -> Res<Config> {
     let mut cfg = if args == ["default"] {
@@ -523,10 +626,44 @@ mod tests {
                 hold: key.into(),
                 hover_ms: 60000,
                 hold_ms: 0,
+                ..Preferences::default()
             };
             assert_eq!(Preferences::unpack(p.packed().unwrap()).unwrap(), p);
         }
         assert!(Preferences::unpack(-1).is_err());
+    }
+    #[test]
+    fn extended_options_round_trip_and_reject_out_of_range() {
+        let p = Preferences {
+            reveal_ms: 60000,
+            hold_ms: 60000,
+            hover_ms: 60000,
+            mode: Mode::Hold,
+            hold: "XButton2".into(),
+            margin_px: 100,
+            opacity: 10,
+            strategy: Strategy::Alpha,
+            latch: true,
+            hide_switcher: true,
+        };
+        assert_eq!(
+            Preferences::unpack(p.packed().unwrap())
+                .unwrap()
+                .with_options(p.options())
+                .unwrap(),
+            p
+        );
+        for invalid in [
+            "revealMs=60001",
+            "marginPx=101",
+            "opacity=0",
+            "opacity=101",
+            "strategy=other",
+            "latch=yes",
+            "hideSwitcher=yes",
+        ] {
+            assert!(Preferences::default().edit(&[invalid.into()]).is_err());
+        }
     }
     #[test]
     fn only_hold_accepts_bare_keys() {
@@ -535,6 +672,9 @@ mod tests {
             ("Ctrl", 17),
             ("Shift", 16),
             ("Space", 32),
+            ("MButton", 4),
+            ("XButton1", 5),
+            ("XButton2", 6),
             ("A", 65),
             ("0", 48),
             ("F1", 112),

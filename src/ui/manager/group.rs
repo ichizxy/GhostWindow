@@ -1,6 +1,7 @@
 //! One pump, one hotkey owner and one pointer sample for all live windows.
 use super::*;
-use crate::{controller, runtime, source::Guard};
+use crate::{controller, profiles, runtime, source::Guard};
+use std::collections::HashSet;
 use std::{
     cell::OnceCell,
     time::{Duration, Instant},
@@ -52,23 +53,121 @@ impl Window {
     }
 }
 
+#[derive(Eq, Hash, PartialEq)]
+struct Generation {
+    hwnd: isize,
+    pid: u32,
+    tid: u32,
+    start: i64,
+}
+impl From<&Lease> for Generation {
+    fn from(a: &Lease) -> Self {
+        Self {
+            hwnd: a.hwnd,
+            pid: a.pid,
+            tid: a.tid,
+            start: a.start,
+        }
+    }
+}
 pub(super) struct Group {
     pub items: Vec<Window>,
     pub keys: Keys,
     pub config: keys::Config,
+    pub profiles: profiles::Profiles,
+    pub profile_error: bool,
+    skipped: HashSet<Generation>,
+    next_scan: Instant,
     pub warning: Option<String>,
     pub h: HWND,
 }
 impl Group {
     pub fn new(h: HWND) -> Res<Self> {
         let config = keys::load()?;
+        let profiles = profiles::load();
+        let profile_error = profiles.is_err();
         Ok(Self {
+            profiles: profiles.unwrap_or_default(),
+            profile_error,
+            skipped: HashSet::new(),
+            next_scan: Instant::now() + Duration::from_secs(2),
             items: vec![],
             keys: Keys::new(h),
             config,
-            warning: None,
+            warning: profile_error.then(|| "profile_config".to_string()),
             h,
         })
+    }
+    pub fn preset(&self, a: &Lease) -> Preferences {
+        profiles::find(&self.profiles, &a.image)
+            .map(|p| &p.rule)
+            .unwrap_or(&self.config.settings)
+            .clone()
+    }
+    pub fn save_profiles(&mut self, next: profiles::Profiles) -> Res {
+        check(!self.profile_error, "profile_config")?;
+        profiles::save(&next)?;
+        // A newly granted rule starts with future windows, never siblings
+        // that were already open while the user was editing the profile.
+        let newly_enabled = |path: &str| {
+            profiles::find(&next, path).is_some_and(|p| p.auto)
+                && !profiles::find(&self.profiles, path).is_some_and(|p| p.auto)
+        };
+        if next.iter().any(|p| newly_enabled(&p.path)) {
+            for row in picker::rows() {
+                if newly_enabled(&row.a.image) {
+                    self.skipped.insert(Generation::from(&row.a));
+                }
+            }
+        }
+        self.profiles = next;
+        Ok(())
+    }
+    pub fn scan(&mut self) -> bool {
+        if Instant::now() < self.next_scan {
+            return false;
+        }
+        self.next_scan = Instant::now() + Duration::from_secs(2);
+        if !self.profiles.iter().any(|p| p.auto) {
+            return false;
+        }
+        // One takeover per pass. Never wake a minimized app or steal an
+        // existing lease. Explicit releases stay excluded for this generation.
+        let rows = picker::rows();
+        self.skipped.retain(|id| {
+            // SAFETY: only test liveness, a later match verifies the full generation.
+            unsafe { IsWindow(id.hwnd as HWND) != 0 }
+        });
+        for row in rows {
+            let a = &row.a;
+            if a.was_minimized
+                || self.index(a.hwnd).is_some()
+                || !profiles::find(&self.profiles, &a.image).is_some_and(|p| p.auto)
+            {
+                continue;
+            }
+            let id = Generation::from(a);
+            if !self.skipped.insert(id) {
+                continue;
+            }
+            let result = (|| -> Res {
+                let fresh = picker::begin(&row, true)?;
+                check(fresh.image == row.a.image, "identity")?;
+                let rule = self.preset(&fresh);
+                self.add(fresh, row.title, rule)?;
+                let i = self.items.len() - 1;
+                if let Err(e) = self.items[i].c.toggle_auto() {
+                    self.release(i)?;
+                    return Err(e);
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                self.warning = Some(e);
+            }
+            return true;
+        }
+        false
     }
     pub fn index(&self, source: isize) -> Option<usize> {
         self.items.iter().position(|w| w.c.a.hwnd == source)
@@ -155,6 +254,7 @@ impl Group {
             }
             let mut c = Controller::new(a, guard);
             c.keys = self.keys.view(&rule)?;
+            c.a.configure_visuals(&rule)?;
             c.settings = rule;
             c.grace(1200);
             let watch = Watch::new(&c.a);
@@ -193,12 +293,8 @@ impl Group {
         if !a.was_minimized {
             a.probe()?;
         }
-        self.attach(
-            a,
-            caption(hwnd as HWND),
-            self.config.settings.clone(),
-            request.crop,
-        )?;
+        let rule = self.preset(&a);
+        self.attach(a, caption(hwnd as HWND), rule, request.crop)?;
         Ok(self.items[self.index(hwnd).ok_or("source_lost")?].c.a.token)
     }
     pub fn release(&mut self, i: usize) -> Res {
@@ -226,6 +322,9 @@ impl Group {
             "session_end",
             w.fault.as_deref().unwrap_or("released"),
         );
+        if self.profiles.iter().any(|p| p.auto) {
+            self.skipped.insert(Generation::from(&w.c.a));
+        }
         self.items.remove(i);
         self.rebind()
     }

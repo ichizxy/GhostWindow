@@ -30,7 +30,17 @@ pub fn property(token: i64) -> Vec<u16> {
 }
 pub fn rule(a: &Lease) -> Res<keys::Preferences> {
     check(a.managed, "not_managed")?;
-    keys::Preferences::unpack(send(endpoint(a)?, a.token, GET_RULE, 0, 250)? as isize)
+    let h = endpoint(a)?;
+    let rule = keys::Preferences::unpack(send(h, a.token, GET_RULE, 0, 250)? as isize)?;
+    rule.with_options(send(h, a.token, GET_RULE, 1, 250)? as u32)
+}
+
+// Panel tokens are positive 31-bit generations. The upper 32 bits carry
+// options in the same synchronous transaction as the original rule fields.
+pub fn set_rule(a: &Lease, rule: &keys::Preferences) -> Res {
+    let value = rule.packed()?;
+    let w = a.token | ((rule.options() as i64) << 32);
+    result(send(endpoint(a)?, w, SET_RULE, value, 4000)?)
 }
 
 pub fn publish(hwnd: HWND, token: i64) -> Res {
@@ -86,12 +96,16 @@ fn send(h: HWND, token: i64, id: u32, value: isize, ms: u32) -> Res<usize> {
 }
 pub fn request(a: &Lease, id: u32, value: isize) -> Res {
     let reply = send(endpoint(a)?, a.token, id, value, 4000)?;
+    result(reply)
+}
+fn result(reply: usize) -> Res {
     check(reply != 2, "toolbar_hotkey_unavailable")?;
     check(reply != 3, "hold_not_configured")?;
     check(reply != 4, "maximized")?;
     check(reply != 5, "rule_conflict")?;
     check(reply != 6, "select_first")?;
     check(reply != 7, "restore_failed")?;
+    check(reply != 8, "switcher_hidden")?;
     check(reply == 1, "command")
 }
 pub fn active(a: &Lease) -> Res<keys::Map> {

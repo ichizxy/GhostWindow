@@ -37,6 +37,23 @@ impl Lease {
         Ok(())
     }
     pub fn sync_visibility(&mut self) -> Res<bool> {
+        if self.alpha_hide || (1..255).contains(&self.opacity) {
+            let expected = if self.alpha_hide && self.hidden {
+                0
+            } else {
+                self.opacity
+            };
+            check(self.current_alpha() == Some(expected), "opacity_changed")?;
+        }
+        if self.alpha_hide {
+            check(self.visible(), "external_hide")?;
+            return Ok(false);
+        }
+        self.sync_native()
+    }
+    // A strategy change may apply a native hide while the layer is still
+    // transparent. Verify native visibility independently during that step.
+    fn sync_native(&mut self) -> Res<bool> {
         if !self.whole || self.visible() != self.hidden {
             return Ok(false);
         }
@@ -90,7 +107,7 @@ impl Lease {
     fn whole_visibility(&mut self, on: bool) -> Res {
         self.identity(true)?;
         if !on {
-            self.sync_visibility()?;
+            self.sync_native()?;
             if self.hidden {
                 return Ok(());
             }
@@ -116,6 +133,13 @@ impl Lease {
         self.confirm_show(Instant::now())
     }
     pub fn show(&mut self, on: bool) -> Res {
+        if self.alpha_hide {
+            if self.hidden == on {
+                self.write_alpha(if on { self.opacity } else { 0 })?;
+                self.hidden = !on;
+            }
+            return Ok(());
+        }
         if self.whole {
             return self.whole_visibility(on);
         }
@@ -152,7 +176,7 @@ impl Lease {
         Ok(())
     }
     pub fn taskbar(&mut self, on: bool) -> Res {
-        if self.whole && self.hidden {
+        if self.no_switcher || self.whole && self.hidden && !self.alpha_hide {
             if on {
                 self.remove("tab")?
             } else {

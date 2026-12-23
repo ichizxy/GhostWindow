@@ -69,6 +69,20 @@ fn data(h: HWND, icon: HICON) -> NOTIFYICONDATAW {
     }
     n
 }
+const BLANK: *const u16 = w!("GhostA2_TransparentIcon");
+const TRANSPARENT: *const u16 = w!("GhostA2_TransparentTray");
+
+pub(super) fn apply_icon(h: HWND, on: bool) {
+    // SAFETY: the form owns both icon handles. The title always uses the ghost.
+    unsafe {
+        if on && !GetPropW(h, BLANK).is_null() {
+            SetPropW(h, TRANSPARENT, 1 as HANDLE);
+        } else {
+            RemovePropW(h, TRANSPARENT);
+        }
+    }
+    restore(h);
+}
 pub(super) struct Tray(HWND, HICON);
 impl Tray {
     pub fn install(h: HWND) -> Self {
@@ -78,7 +92,20 @@ impl Tray {
         unsafe {
             if !icon.is_null() && SetPropW(h, PROPERTY, icon) != 0 {
                 SendMessageW(h, WM_SETICON, ICON_SMALL as usize, icon as isize);
-                restore(h);
+                // A monochrome icon with AND=1, XOR=0 preserves every background pixel.
+                let blank = CreateIcon(
+                    GetModuleHandleW(null()),
+                    32,
+                    32,
+                    1,
+                    1,
+                    [255; 128].as_ptr(),
+                    [0; 128].as_ptr(),
+                );
+                if !blank.is_null() && SetPropW(h, BLANK, blank) == 0 {
+                    DestroyIcon(blank);
+                }
+                apply_icon(h, keys::tray_icon(None).unwrap_or(false));
             }
         }
         Self(h, icon)
@@ -87,12 +114,19 @@ impl Tray {
 pub(super) fn restore(h: HWND) {
     // SAFETY: only live tray owners have the icon property; Shell copies n.
     unsafe {
-        let icon = GetPropW(h, PROPERTY);
+        let icon = GetPropW(
+            h,
+            if GetPropW(h, TRANSPARENT).is_null() {
+                PROPERTY
+            } else {
+                BLANK
+            },
+        );
         if icon.is_null() || FindWindowW(w!("Shell_TrayWnd"), null()).is_null() {
             return;
         }
         let n = data(h, icon);
-        if Shell_NotifyIconW(NIM_ADD, &n) != 0 || Shell_NotifyIconW(NIM_MODIFY, &n) != 0 {
+        if Shell_NotifyIconW(NIM_MODIFY, &n) != 0 || Shell_NotifyIconW(NIM_ADD, &n) != 0 {
             Shell_NotifyIconW(NIM_SETVERSION, &n);
         }
     }
@@ -105,6 +139,11 @@ impl Drop for Tray {
             if !RemovePropW(self.0, PROPERTY).is_null() {
                 Shell_NotifyIconW(NIM_DELETE, &data(self.0, self.1));
                 SendMessageW(self.0, WM_SETICON, ICON_SMALL as usize, 0);
+            }
+            RemovePropW(self.0, TRANSPARENT);
+            let blank = RemovePropW(self.0, BLANK);
+            if !blank.is_null() {
+                DestroyIcon(blank);
             }
             if !self.1.is_null() {
                 DestroyIcon(self.1);
@@ -190,6 +229,15 @@ pub(super) fn action(m: &MSG, session: Option<Session>) -> Option<Action> {
             t!("exit")
         };
         item(3, &t!("settings_menu"));
+        let transparent = !GetPropW(h, TRANSPARENT).is_null();
+        let flags = if transparent {
+            MF_CHECKED
+        } else if GetPropW(h, BLANK).is_null() {
+            MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        AppendMenuW(menu, flags, 5, wide(&t!("transparent_tray")).as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         item(4, &exit);
         let mut p = POINT {
@@ -216,6 +264,20 @@ pub(super) fn action(m: &MSG, session: Option<Session>) -> Option<Action> {
             2 => Some(ShowSource),
             3 => Some(Settings),
             4 => Some(Exit),
+            5 => {
+                match keys::tray_icon(Some(!transparent)) {
+                    Ok(on) => apply_icon(h, on),
+                    Err(e) => {
+                        MessageBoxW(
+                            h,
+                            wide(&keys::detail(&e)).as_ptr(),
+                            w!("Ghost A2"),
+                            MB_ICONWARNING,
+                        );
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }

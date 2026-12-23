@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 };
 mod editor;
 mod manager;
+mod options;
 pub(crate) mod picker;
 mod toolbar;
 mod tray;
@@ -65,18 +66,28 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
                 0
             }
             WM_DRAWITEM if l != 0 => {
+                let d = &*(l as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
+                if d.CtlType == windows_sys::Win32::UI::Controls::ODT_COMBOBOX {
+                    manager::paint::controls::item(d);
+                    return 1;
+                }
                 if GetWindowLongPtrW(h, 0) != 0
                     || !GetPropW(h, windows_sys::w!("Tutorial")).is_null()
                 {
-                    manager::paint::draw(
-                        &*(l as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT),
-                    );
+                    manager::paint::draw(d);
                     return 1;
                 }
-                draw_button(&*(l as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT));
+                if !GetPropW(h, windows_sys::w!("SettingsSurface")).is_null() {
+                    manager::paint::dialog(d);
+                } else {
+                    draw_button(d);
+                }
                 1
             }
-            WM_CTLCOLOREDIT if GetWindowLongPtrW(h, 0) != 0 => {
+            WM_CTLCOLOREDIT
+                if GetWindowLongPtrW(h, 0) != 0
+                    || !GetPropW(h, windows_sys::w!("SettingsSurface")).is_null() =>
+            {
                 let dc = w as HDC;
                 SetTextColor(dc, 0x36291a);
                 SetBkColor(dc, 0xf8f6f4);
@@ -84,6 +95,21 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
                 GetStockObject(DC_BRUSH) as isize
             }
             WM_CTLCOLORSTATIC => {
+                if !GetPropW(h, windows_sys::w!("SettingsSurface")).is_null() {
+                    if matches!(GetDlgCtrlID(l as HWND), 52 | 53 | 58 | 92 | 93) {
+                        SetBkColor(w as HDC, 0xf8f6f4);
+                        SetDCBrushColor(w as HDC, 0xf8f6f4);
+                        return GetStockObject(DC_BRUSH) as isize;
+                    }
+                    SetTextColor(
+                        w as HDC,
+                        if GetDlgCtrlID(l as HWND) == 70 {
+                            0x294db1
+                        } else {
+                            0x483825
+                        },
+                    );
+                }
                 if !GetPropW(l as HWND, windows_sys::w!("KeyError")).is_null() {
                     SetTextColor(w as HDC, 0x2922a8);
                 }
@@ -339,6 +365,11 @@ impl Form {
         unsafe {
             let dpi = GetDpiForWindow(self.h) as i32;
             let [x, y, w, h] = b.map(|v| scale(v, dpi));
+            let style = if class == "COMBOBOX" {
+                style | (CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32
+            } else {
+                style
+            };
             let c = CreateWindowExW(
                 0,
                 wide(class).as_ptr(),
@@ -354,6 +385,12 @@ impl Form {
                 null(),
             );
             check(!c.is_null(), "control")?;
+            if class == "COMBOBOX"
+                || (class == "BUTTON"
+                    && matches!((style & 15) as i32, BS_AUTOCHECKBOX | BS_AUTORADIOBUTTON))
+            {
+                manager::paint::controls::install(c, class == "COMBOBOX")?;
+            }
             SendMessageW(
                 c,
                 WM_SETFONT,

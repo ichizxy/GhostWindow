@@ -236,6 +236,7 @@ impl Lease {
     // The normal timer path needs just a bounding-box query, not an HRGN
     // allocation or journal read. Revalidate fully before any write.
     pub fn sync_crop(&mut self) -> Res {
+        let masked = self.hidden && !self.alpha_hide;
         // Resizing with non-client rendering disabled can restore the system's
         // full rounded region even while masked. Only replace that exact frame.
         if self.default_frame
@@ -244,11 +245,11 @@ impl Lease {
             let mut b = RECT::default();
             // SAFETY: writable RECT, read-only region query.
             let kind = unsafe { GetWindowRgnBox(self.h(), &mut b) };
-            if (self.hidden && kind == 1) || (!self.hidden && kind == 2 && rect(b) == self.part) {
+            if (masked && kind == 1) || (!masked && kind == 2 && rect(b) == self.part) {
                 return Ok(());
             }
             let live = read(self.h())?;
-            let wanted: &[i32] = if self.hidden { &[] } else { crop };
+            let wanted: &[i32] = if masked { &[] } else { crop };
             if live.as_deref() != Some(wanted) {
                 check(self.is_live_frame(live.as_deref())?, "region_conflict")?;
                 self.apply(live.as_deref(), Some(wanted), false)?;
@@ -265,7 +266,7 @@ impl Lease {
         watch.next_check = Some(now + Duration::from_millis(120));
         // SAFETY: read-only query with a writable RECT.
         if unsafe { GetWindowRgnBox(self.h(), &mut RECT::default()) } == 0 {
-            self.repair_crop(if self.hidden { &[] } else { crop })?;
+            self.repair_crop(if masked { &[] } else { crop })?;
         }
         Ok(())
     }
@@ -420,6 +421,53 @@ impl Lease {
     pub fn visible_part(&self, b: Rect) -> Option<Rect> {
         clipped_box(self.crop.as_deref()?, self.part, b)
     }
+    // The exit margin only retains a visible window. It never expands the
+    // region that wakes a hidden window, or crosses a maximized monitor seam.
+    pub fn near(&self, b: Rect, x: i32, y: i32, margin: u8) -> Res<bool> {
+        let m = i32::from(margin);
+        let sensor = self.sensor_bounds(b)?;
+        if self.maximized()
+            && (x < sensor.x
+                || x >= sensor.x + sensor.w
+                || y < sensor.y
+                || y >= sensor.y + sensor.h)
+        {
+            return Ok(false);
+        }
+        let mut overlap = intersect(
+            sensor,
+            Rect {
+                x: x - m,
+                y: y - m,
+                w: m * 2 + 1,
+                h: m * 2 + 1,
+            },
+        );
+        if overlap.w <= 0 || overlap.h <= 0 {
+            return Ok(false);
+        }
+        if self.whole {
+            return Ok(true);
+        }
+        overlap.x -= b.x;
+        overlap.y -= b.y;
+        let r = intersect(overlap, self.part);
+        if r.w <= 0 || r.h <= 0 {
+            return Ok(false);
+        }
+        if self.crop.as_ref().is_some_and(|d| d.len() == 12) {
+            return Ok(true);
+        }
+        let region = self.hit_region.as_ref().ok_or("select_first")?;
+        let query = RECT {
+            left: r.x,
+            top: r.y,
+            right: r.x + r.w,
+            bottom: r.y + r.h,
+        };
+        // SAFETY: region belongs to this lease; query uses local window coordinates.
+        Ok(unsafe { RectInRegion(region.0, &query) } != 0)
+    }
     pub fn inside(&self, b: Rect, x: i32, y: i32) -> Res<bool> {
         let contains =
             |r: Rect, x: i32, y: i32| x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
@@ -520,6 +568,9 @@ mod tests {
         assert!(a.inside(size, 90, 20).unwrap());
         assert!(!a.inside(size, 90, 70).unwrap());
         assert!(a.inside(size, 30, 70).unwrap());
+        assert!(a.near(size, 64, 70, 5).unwrap());
+        assert!(!a.near(size, 65, 70, 5).unwrap());
+        assert!(!a.near(size, 90, 70, 5).unwrap());
     }
     #[test]
     fn clipped_irregular_region_excludes_empty_corner() {

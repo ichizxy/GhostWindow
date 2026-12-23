@@ -35,6 +35,34 @@ def capture(h, name):
         g.DeleteDC(mem)
         u.ReleaseDC(h, dc)
 
+def icon_visible(h, name):
+    # Draw the app-owned icon into memory on light and dark backgrounds.
+    # A transparent AND/XOR icon must preserve every RGB pixel of both.
+    icon = u.GetPropW(h,name)
+    assert icon
+    g = c.windll.gdi32
+    dc = u.GetDC(h)
+    mem = g.CreateCompatibleDC(dc)
+    bmp = g.CreateCompatibleBitmap(dc,32,32)
+    prev = g.SelectObject(mem,bmp)
+    def pixels():
+        buf = c.create_string_buffer(32*32*4)
+        assert g.GetBitmapBits(bmp,len(buf),buf)==len(buf)
+        return buf.raw[0::4]+buf.raw[1::4]+buf.raw[2::4]
+    try:
+        for rop in (0x42,0xff0062):
+            assert g.PatBlt(mem,0,0,32,32,rop)
+            before=pixels()
+            assert u.DrawIconEx(mem,0,0,icon,32,32,0,0,3)
+            if pixels()!=before:
+                return True
+        return False
+    finally:
+        g.SelectObject(mem,prev)
+        g.DeleteObject(bmp)
+        g.DeleteDC(mem)
+        u.ReleaseDC(h,dc)
+
 def label(h):
     s = c.create_unicode_buffer(512)
     assert u.SendMessageTimeoutW(h, 13, len(s), s, 34, 1000, c.byref(c.c_size_t()))
@@ -82,6 +110,32 @@ def agent_flow(result):
         assert len(cli("--sessions"))==1
         second=cli("--add",z["id"],"--crop","50","60","280","160","--assume-rect")
         assert first["owner"]==second["owner"] and "Width=280" in second["box"]
+        token=str(second["token"])
+        for lease in (token,t):
+            hwnd=cli("--status",lease)["hwnd"]
+            original=u.GetWindowLongW(hwnd,-20)
+            state=cli("--rule",lease,"hideSwitcher=on")
+            assert state["toolWindow"] and not state["taskbarWanted"] and state["visible"],state
+            assert (u.GetWindowLongW(hwnd,-20)&0x40080)==0x80
+            rejected("switcher_hidden","--set",lease,"taskbar","on")
+            assert cli("--set",lease,"show","off")["hidden"]
+            off=cli("--rule",lease,"hideSwitcher=off")
+            assert off["hidden"] and not off["toolWindow"],off
+            assert (u.GetWindowLongW(hwnd,-20)&0x40080)==(original&0x40080)
+            assert cli("--set",lease,"show","on")["visible"]
+            rule=cli("--rule",lease,"opacity=80","marginPx=8","revealMs=145","strategy=alpha","latch=on")["rule"]
+            assert rule["revealMs"]==145 and rule["marginPx"]==8 and rule["latch"] and rule["strategy"]=="alpha",rule
+            assert cli("--status",lease)["alpha"]==204
+            hidden=cli("--set",lease,"show","off")
+            assert hidden["visible"] and hidden["hidden"] and hidden["alpha"]==0,hidden
+            assert cli("--rule",lease,"strategy=native")["hidden"]
+            assert cli("--rule",lease,"strategy=alpha")["alpha"]==0
+            assert cli("--set",lease,"show","on")["alpha"]==204
+            assert cli("--rule",lease,"opacity=100","strategy=native","latch=off")["alpha"] is None
+            rejected("invalid_opacity","--rule",lease,"opacity=0")
+        result["switcher"]="ok"
+        result["opacity"]="ok"
+        assert cli("--set",t,"hover","on")["hover"]
         assert cli("--release",str(second["token"]))["pending"]
         assert cli("--status",t)["hover"]
         assert not cli("--release",t)["pending"]
@@ -95,6 +149,107 @@ def agent_flow(result):
             wait(lambda: not u.IsWindow(bar))
         wait(lambda:not cli("--sessions"))
 
+def preferences_flow(result):
+    # Only copied test installs and this worker's windows can be matched.
+    assert not cli("--profiles")
+    app=str(Path(sys.executable).resolve())
+    saved=cli("--profile",app,"mode=hover","revealMs=180","marginPx=7","hold=XButton1","latch=on")[0]
+    assert not saved["auto"] and saved["rule"]["hold"]=="XButton1"
+    assert cli("--profiles")==[saved]
+    for auto in (False,True):
+        proc=sp.Popen([b.exe],stdout=sp.PIPE)
+        bar=None
+        try:
+            bar=wait(lambda:u.FindWindowW("GhostA2RustForm","Ghost A2"))
+            wait(lambda:u.GetPropW(bar,"GhostA2_Add_v1"))
+            child=lambda i:u.GetDlgItem(bar,i)
+            def form(action,title):
+                post(bar,action)
+                h=wait(lambda:u.FindWindowW("GhostA2RustForm",title))
+                wait(lambda:u.IsWindowVisible(h))
+                return h
+            def press(h,idx):
+                post(h,idx)
+                wait(lambda:not u.IsWindow(h))
+            if not auto:
+                wait(lambda:label(child(53))=="180")
+                assert not cli("--sessions")
+                capture(bar,"hover-options")
+                h=form(10,"Ghost A2 · 设置")
+                for radio in (51,50):
+                    u.SendMessageW(u.GetDlgItem(h,radio),0xf5,0,0)
+                    wait(lambda:bool(u.IsWindowEnabled(u.GetDlgItem(h,96)))==(radio==50))
+                    assert u.SendMessageW(u.GetDlgItem(h,radio),0xf0,0,0)
+                    assert not u.SendMessageW(u.GetDlgItem(h,101-radio),0xf0,0,0)
+                assert u.SendMessageW(u.GetDlgItem(h,58),12,0,"120")
+                assert not u.SendMessageW(u.GetDlgItem(h,98),0xf0,0,0)
+                u.SendMessageW(u.GetDlgItem(h,98),0xf5,0,0)  # BM_CLICK
+                assert u.SendMessageW(u.GetDlgItem(h,98),0xf0,0,0)
+                combo=u.GetDlgItem(h,95)
+                initial=u.SendMessageW(combo,0x147,0,0)
+                assert initial in (0,1)
+                u.SendMessageW(combo,0x14f,1,0)  # CB_SHOWDROPDOWN
+                assert u.SendMessageW(combo,0x157,0,0)
+                popup=wait(lambda:u.FindWindowW("ComboLBox",None))
+                capture(popup,"hide-strategies")
+                u.SendMessageW(combo,0x14f,0,0)
+                assert u.SendMessageW(combo,0x14e,1-initial,0)==1-initial
+                assert u.SendMessageW(combo,0x14e,initial,0)==initial
+                result["native_controls"]="ok"
+                capture(h,"defaults")
+                press(h,31)
+                assert cli("--tray-icon")["transparentTray"]
+                wait(lambda:u.GetPropW(bar,"GhostA2_TransparentTray"))
+                assert not icon_visible(bar,"GhostA2_TransparentIcon")
+                assert icon_visible(bar,"GhostA2_TrayIcon")
+                assert cli("--settings")["revealMs"]==120
+                assert label(child(53))=="180"
+                h=form(30,"窗口高级设置")
+                assert label(u.GetDlgItem(h,92))=="7"
+                assert u.SendMessageW(u.GetDlgItem(h,93),12,0,"0")
+                post(h,1)
+                wait(lambda:label(u.GetDlgItem(h,70)))
+                assert u.SendMessageW(u.GetDlgItem(h,93),12,0,"80")
+                u.SendMessageW(u.GetDlgItem(h,97),0xf1,1,0)
+                capture(h,"advanced")
+                press(h,1)
+                h=form(31,"应用规则")
+                box=u.GetDlgItem(h,13)
+                assert not u.SendMessageW(box,0xf0,0,0)
+                u.SendMessageW(box,0xf1,1,0)
+                capture(h,"profiles")
+                press(h,1)
+                saved=cli("--profiles")[0]
+                assert saved["auto"] and saved["rule"]["opacity"]==80 and saved["rule"]["hideSwitcher"]
+                time.sleep(2.2)
+                assert not cli("--sessions")
+                # A new eligible window is picked up even without refreshing the list.
+                count=len(b.handles)
+                threading.Thread(target=b.fixture,daemon=True).start()
+                wait(lambda:len(b.handles)>count)
+            assert u.GetPropW(bar,"GhostA2_TransparentTray")
+            watched=b.handles[0] if auto else b.handles[-1]
+            def ready():
+                rows=cli("--sessions")
+                if any(s["hwnd"]==watched for s in rows) and all(s.get("hover") and s.get("rule") for s in rows):
+                    return rows
+            rows=wait(ready,12)
+            assert all(s["whole"] and s["hover"] and s["rule"]==saved["rule"] and s["alpha"]==204 and s["toolWindow"] for s in rows),rows
+            row=next(s for s in rows if s["hwnd"]==watched)
+            cli("--release",str(row["token"]))
+            time.sleep(2.2)
+            assert not u.GetPropW(row["hwnd"],"GhostA2_151005_Lease")
+        finally:
+            if bar: u.PostMessageW(bar,16,0,0)
+            proc.wait(8)
+            wait(lambda:not cli("--sessions"))
+    assert all(not u.GetWindowLongW(h,-20)&0x80080 for h in b.handles)
+    assert not cli("--tray-icon","normal")["transparentTray"]
+    result["tray_mode"]="ok"
+    assert cli("--profile",app,"remove")==[]
+    assert cli("--settings","default")["revealMs"]==0
+    result["profiles"]="ok"
+
 def run():
     for title in ["项目笔记  —  周三", "音乐播放器", "团队日历"]:
         idx = len(b.handles)
@@ -104,6 +259,9 @@ def run():
     os.environ["GHOST_A2_TEST_PID"] = str(os.getpid())
     first, second = b.handles[:2]
     third = b.handles[2]
+    # Exercise restoration both with and without WS_EX_APPWINDOW.
+    u.SetWindowLongW(first,-20,u.GetWindowLongW(first,-20)|0x40000)
+    assert u.GetWindowLongW(first,-20)&0x40000
     result = {}
     agent_flow(result)
     for crash in (False, True):
@@ -131,8 +289,7 @@ def run():
             def change_language(tag, heading):
                 options = cli("--language")["available"]
                 index = next(i for i, opt in enumerate(options) if opt["tag"] == tag)
-                assert u.SendMessageW(child(29), 0x14E, index, 0) == index  # CB_SETCURSEL
-                post(bar, 29, 1)  # CBN_SELCHANGE
+                post(bar,1000+index)  # language popup WM_COMMAND
                 wait(lambda: label(child(73)) == heading)
                 assert cli("--language")["language"] == tag
             def choose(h):
@@ -145,6 +302,19 @@ def run():
                 wait(lambda: u.SendMessageW(listing,0x18b,0,0)==3)
                 choose(first)
                 capture(bar,"picker")
+                # Real menu labels and checked state on the worker's private desktop.
+                for button,first_cmd,entries in [(34,900,4),(29,1000,len(cli("--language")["available"]))]:
+                    post(bar,button)
+                    try:
+                        popup=wait(lambda:u.FindWindowW("#32768",None))
+                        menu=wait(lambda:u.SendMessageW(popup,0x1e1,0,0))  # MN_GETHMENU
+                        assert u.GetMenuItemCount(menu)==entries
+                        assert u.GetMenuItemID(menu,0)==first_cmd
+                        assert sum(bool(u.GetMenuState(menu,i,0x400)&8) for i in range(entries))==1
+                    finally:
+                        u.SendMessageW(bar,0x1f,0,0)  # WM_CANCELMODE
+                    wait(lambda:not u.FindWindowW("#32768",None))
+                result["menus"]="ok"
                 post(bar,14)
                 guide = wait(lambda:u.FindWindowW("GhostA2RustForm","Ghost A2 · 使用教程"))
                 wait(lambda:u.IsWindowVisible(guide))
@@ -190,6 +360,7 @@ def run():
             assert cli("--status",x)["rule"]["hoverMs"]==721
             assert not u.IsWindowVisible(second)
             if crash:
+                assert cli("--rule",x,"strategy=alpha","opacity=60","hideSwitcher=on")["alpha"]==153
                 assert cli("--set",x,"show","off")["hidden"]
                 proc.kill()
             else:
@@ -206,9 +377,59 @@ def run():
                 assert label(child(52))=="419" and label(child(71))==label(second)
                 assert cli("--status",x)["hover"] and cli("--status",y)["rule"]["holdMs"]==130
                 capture(bar,"rules-en")
+                for msg,btn,name in [(0x207,0,"MButton"),(0x20b,1,"XButton1"),(0x20b,2,"XButton2")]:
+                    old=label(child(16))
+                    post(bar,16)
+                    wait(lambda:label(child(16))!=old)
+                    assert u.PostMessageW(child(16),msg,btn<<16,0)
+                    wait(lambda:label(child(16))==name)
+                post(bar,20)
+                wait(lambda:cli("--status",y)["rule"]["hold"]=="XButton2")
+                result["mouse_recording"]="ok"
+                for action,title,shot in [(30,"Window options","advanced-en"),(10,"Ghost A2 · Settings","defaults-en"),(31,"App rules","profiles-en")]:
+                    post(bar,action)
+                    dialog=wait(lambda:u.FindWindowW("GhostA2RustForm",title))
+                    wait(lambda:u.IsWindowVisible(dialog))
+                    capture(dialog,shot)
+                    post(dialog,2)
+                    wait(lambda:not u.IsWindow(dialog))
                 change_language("zh-CN", "显示规则")
                 assert label(child(52))=="419"
                 result["languages"]="ok"
+                # Only the first rule is running. Sort commands must not redirect
+                # the pending edit to another HWND.
+                count=lambda:u.SendMessageW(listing,0x18b,0,0)
+                at=lambda i:u.SendMessageW(listing,0x199,i,0)
+                assert at(0)==first and at(1)==second
+                for cmd,caption in [(901,"应用名称"),(903,"进程 ID")]:
+                    post(bar,cmd)
+                    wait(lambda:label(child(34))==caption)
+                post(bar,902)
+                wait(lambda:label(child(34))=="窗口标题")
+                assert [at(i) for i in range(3)]==sorted(b.handles,key=label)
+                assert label(child(71))==label(second) and label(child(52))=="419"
+                post(bar,33)
+                wait(lambda:count()==1)
+                assert at(0)==first
+                capture(bar,"active")
+                assert u.SendMessageW(child(9),12,0,"PYTHON "+str(os.getpid())+" 项目")
+                wait(lambda:label(child(35))=="清空")
+                assert count()==1 and at(0)==first
+                assert u.SendMessageW(child(9),12,0,"unmatched-query")
+                wait(lambda:not count())
+                assert not u.IsWindowVisible(child(15))
+                capture(bar,"empty")
+                post(bar,36)
+                wait(lambda:count()==1)
+                assert not label(child(9))
+                assert u.SendMessageW(child(9),12,0,"  项目   ")
+                wait(lambda:label(child(35))=="清空")
+                post(bar,35)
+                wait(lambda:not label(child(9)))
+                post(bar,32)
+                post(bar,900)
+                wait(lambda:count()==3 and at(0)==first)
+                result["filter_sort"]="ok"
                 assert u.SendMessageW(child(9),12,0,"日历")
                 time.sleep(.12)
                 capture(bar,"search")
@@ -279,7 +500,24 @@ def run():
                 sessions=cli("--sessions")
                 assert len(sessions)==3
                 z=str(next(s for s in sessions if s["hwnd"]==third)["token"])
+                before=cli("--status",z)
+                assert u.IsWindowVisible(child(37)) and u.GetPropW(child(37),"Picked")
+                assert u.SendMessageW(child(52),12,0,"521")
+                post(bar,38)
+                wait(lambda:u.GetPropW(child(38),"Picked"))
+                assert label(child(52))=="521"
+                capture(bar,"crop-focus")
+                after=cli("--status",z)
+                for key in ("token","box","whole","hidden","bounds","rule"):
+                    assert before[key]==after[key], key
+                post(bar,37)
+                wait(lambda:u.GetPropW(child(37),"Picked"))
                 assert cli("--set",z,"show","off")["hidden"]
+                wait(lambda:label(child(72))=="窗口已隐藏")
+                post(bar,38)
+                wait(lambda:u.GetPropW(child(38),"Picked"))
+                assert cli("--status",z)["hidden"]
+                result["preview_modes"]="ok"
                 assert u.GetWindowRgnBox(third,c.byref(w.RECT()))==1
                 assert cli("--status",x)["hover"] and cli("--status",y)["visible"]
                 assert cli("--release",z)["pending"]
@@ -288,6 +526,8 @@ def run():
                 result["mixed"]="ok"
 
                 choose(second)
+                wait(lambda:not u.IsWindowVisible(child(38)))
+                assert not u.IsWindowVisible(child(37))
                 assert u.SendMessageW(child(52),12,0,"420")
                 post(bar,15)
                 wait(lambda: not u.IsWindowVisible(second))
@@ -311,6 +551,8 @@ def run():
             wait(lambda:not cli("--sessions"))
             for h in b.handles:
                 assert u.IsWindowVisible(h) and not u.GetPropW(h,"GhostA2_151005_Lease")
+                assert not (u.GetWindowLongW(h,-20)&0x80080)
+            assert u.GetWindowLongW(first,-20)&0x40000
             result["crash" if crash else "normal"]="ok"
         finally:
             if proc.poll() is None:
@@ -322,6 +564,7 @@ def run():
                     proc.kill()
                     proc.wait()
             wait(lambda:not cli("--sessions"))
+    preferences_flow(result)
     Path("result.json").write_text(json.dumps(result))
 
 if __name__=="__main__":

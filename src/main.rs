@@ -6,6 +6,7 @@ mod guide;
 mod i18n;
 mod ipc;
 mod keys;
+mod profiles;
 mod runtime;
 mod session;
 mod source;

@@ -272,7 +272,11 @@ impl Lease {
             }
         };
         let pinned = self.ex & 8 != 0;
+        if self.has("switcher") || self.has("switchshow") {
+            attempt(self.switcher(false));
+        }
         attempt(self.restore_mask());
+        attempt(self.restore_layer());
         if self.has("pin") && top(self.hwnd) != pinned {
             attempt(self.write(
                 "pin",
@@ -421,7 +425,7 @@ pub fn watch(token: i64) -> Res {
             {
                 return Ok(());
             }
-            if a.masked()
+            if (a.masked() || a.has("switchshow") || a.has("layer") && a.current_alpha() == Some(0))
                 && let Err(e) = a
                     .identity(true)
                     .and_then(|_| crate::ipc::request(&a, crate::ipc::RESCUE, 0))

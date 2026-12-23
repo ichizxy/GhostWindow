@@ -19,8 +19,10 @@ use windows_sys::{
 };
 mod effects;
 mod journal;
+mod opacity;
 mod region;
 mod status;
+mod switcher;
 pub use journal::{Guard, pending, persist, records, recover, watch};
 use region::{Shape, read};
 
@@ -133,12 +135,14 @@ pub fn same_exe(pid: u32) -> bool {
     image_path(unsafe { GetCurrentProcess() }).is_ok_and(|ours| ours.eq_ignore_ascii_case(&path))
 }
 fn name(p: HANDLE) -> Res<String> {
-    let path = image_path(p)?.to_ascii_lowercase();
+    stem(&image_path(p)?)
+}
+fn stem(path: &str) -> Res<String> {
     Ok(std::path::Path::new(&path)
         .file_stem()
         .ok_or("process_query")?
         .to_string_lossy()
-        .into_owned())
+        .to_ascii_lowercase())
 }
 fn class(h: HWND) -> Res<String> {
     let mut s = [0; 256];
@@ -153,6 +157,8 @@ pub(super) const KEY: *const u16 = w!("GhostA2_151005_Lease");
 pub struct Lease {
     #[serde(skip)]
     pub app: String,
+    #[serde(skip)]
+    pub image: String,
     #[serde(default)]
     pub managed: bool,
     pub hwnd: isize,
@@ -174,9 +180,15 @@ pub struct Lease {
     #[serde(skip)]
     pub hidden: bool,
     #[serde(skip)]
+    pub alpha_hide: bool,
+    #[serde(skip)]
+    opacity: u8,
+    #[serde(skip)]
     pub hover: bool,
     #[serde(skip)]
     pub no_tab: bool,
+    #[serde(skip)]
+    pub no_switcher: bool,
     owner_start: i64,
     controller_elevated: bool,
     dpi: u32,
@@ -227,7 +239,8 @@ impl Lease {
         let tid = unsafe { GetWindowThreadProcessId(h, &mut id) };
         check(tid != 0 && id == pid && pid != process::id(), "pid")?;
         let p = opened(pid, false)?;
-        let exe = name(p.0)?;
+        let image = image_path(p.0)?;
+        let exe = stem(&image)?;
         check(!"ghosta2 dwm csrss winlogon explorer applicationframehost startmenuexperiencehost shellexperiencehost searchhost textinputhost systemsettings taskmgr".split_whitespace().any(|s|s==exe),"system")?;
         let cls = class(h)?;
         check(
@@ -237,6 +250,7 @@ impl Lease {
         let high = elevation(p.0);
         let mut a = Self {
             app: exe,
+            image,
             hwnd,
             pid,
             tid,
@@ -265,7 +279,11 @@ impl Lease {
             )?;
             check(
                 GetWindowLongW(h, GWL_STYLE) & 0x40c00000 == 0xc00000
-                    && GetWindowLongW(h, GWL_EXSTYLE) & 0x084800a0 == 0,
+                    && GetWindowLongW(h, GWL_EXSTYLE) & 0x08400020 == 0
+                    && (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW as i32 == 0
+                        || self.token > 0 && self.has("switcher"))
+                    && (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_LAYERED as i32 == 0
+                        || self.token > 0 && self.has("layer")),
                 "special",
             )
         }

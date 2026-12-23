@@ -63,6 +63,12 @@ pub(super) fn read_ms(input: HWND) -> Res<u32> {
 impl Editor {
     fn reset_delays(&self) {
         set(
+            self.form.child(58),
+            &self.draft.settings.reveal_ms.to_string(),
+        );
+        options::load(&self.form, &self.draft.settings);
+        options::mark(&self.form, 98, self.draft.transparent_tray);
+        set(
             self.form.child(52),
             &self.draft.settings.hover_ms.to_string(),
         );
@@ -80,6 +86,8 @@ impl Editor {
             && (error.is_none()
                 || issue["error"] == "hotkey_unavailable"
                 || issue["error"] == "invalid_delay"
+                || issue["error"] == "invalid_margin"
+                || issue["error"] == "invalid_opacity"
                 || issue["error"] == "hotkey_save");
         for i in 0..=NAMES.len() {
             let name = action(i);
@@ -131,6 +139,7 @@ impl Editor {
             for (id, checked) in [(50, !hold), (51, hold)] {
                 SendMessageW(self.form.child(id), BM_SETCHECK, checked as usize, 0);
             }
+            options::hover_fields(&self.form, !hold);
             EnableWindow(self.form.child(16), hold as i32);
             EnableWindow(self.form.child(31), save as i32);
         }
@@ -140,6 +149,9 @@ impl Editor {
         self.modifier_mask = 0;
         let result = (|| {
             if commit {
+                self.draft.transparent_tray = options::checked(&self.form, 98);
+                self.draft.settings.reveal_ms = read_ms(self.form.child(58))?;
+                options::read(&self.form, &mut self.draft.settings)?;
                 self.draft.settings.hover_ms = read_ms(self.form.child(52))?;
                 self.draft.settings.hold_ms = read_ms(self.form.child(53))?;
             }
@@ -180,28 +192,34 @@ pub(super) fn dialog(
     mut peers: impl FnMut(),
 ) -> Res<bool> {
     let live = controller.is_some() || group;
-    let f = Form::new(&t!("settings_title"), owner.h, 500, 522, None)?;
+    let f = Form::new(&t!("settings_title"), owner.h, 810, 578, None)?;
+    options::surface(&f)?;
+    options::section(&f, 200, &t!("display_rule"), [22, 12, 442, 32])?;
+    options::section(&f, 201, &t!("shortcuts_heading"), [22, 216, 442, 30])?;
+    options::section(&f, 202, &t!("advanced"), [515, 12, 270, 32])?;
+    options::section(&f, 203, &t!("tray_heading"), [515, 364, 270, 30])?;
+    options::section(&f, 210, "", [492, 20, 1, 448])?;
+    options::section(&f, 211, "", [22, 516, 765, 1])?;
+    options::fields(&f, 515, 53)?;
+    options::check_box(&f, 98, &t!("transparent_tray"), [515, 396, 270, 34])?;
+    f.label(59, &t!("enter_delay"), [190, 56, 96, 26])?;
+    options::number(&f, 58, 292, 52, 100)?;
+    f.label(60, &t!("ms"), [404, 56, 64, 26])?;
     for (i, trigger, delay) in [
         (0, t!("hover"), t!("leave_delay")),
         (1, t!("hold"), t!("release_delay")),
     ] {
-        let y = 16 + i * 42;
+        let y = 90 + i * 42;
         let group = if i == 0 { WS_GROUP } else { 0 };
         f.add(
             50 + i,
             &trigger,
-            [22, y, 158, 34],
+            [22, if i == 0 { 50 } else { y }, 158, 34],
             "BUTTON",
             WS_TABSTOP | group | BS_AUTORADIOBUTTON as u32,
         )?;
         f.label(54 + i, &delay, [190, y + 6, 96, 26])?;
-        let edit = f.add(
-            52 + i,
-            "",
-            [292, y + 3, 100, 29],
-            "EDIT",
-            WS_TABSTOP | WS_BORDER | ES_CENTER as u32 | ES_NUMBER as u32,
-        )?;
+        let edit = options::number(&f, 52 + i, 292, y + 2, 100)?;
         // SAFETY: new numeric edit, scalar length limit.
         unsafe {
             SendMessageW(
@@ -213,21 +231,21 @@ pub(super) fn dialog(
         }
         f.label(56 + i, &t!("ms"), [404, y + 6, 64, 26])?;
     }
-    f.label(46, &keys::label(keys::HOLD), [22, 110, 102, 32])?;
-    f.button(16, "", [128, 102, 250, 36])?;
+    f.label(46, &keys::label(keys::HOLD), [22, 182, 102, 32])?;
+    f.button(16, "", [128, 174, 250, 36])?;
     for (i, name) in NAMES.into_iter().enumerate() {
         let label = keys::label(name);
-        let y = 160 + 42 * i as i32;
+        let y = 257 + 37 * i as i32;
         f.label(40 + i as i32, &label, [22, y, 102, 32])?;
-        f.button(10 + i as i32, "", [128, y - 8, 250, 36])?;
+        f.button(10 + i as i32, "", [128, y - 6, 250, 32])?;
         if i < 4 {
-            f.button(20 + i as i32, &t!("clear"), [390, y - 8, 88, 36])?;
+            f.button(20 + i as i32, &t!("clear"), [390, y - 6, 88, 32])?;
         }
     }
-    f.label(30, "", [22, 405, 456, 54])?;
-    f.button(32, &t!("reset"), [22, 464, 120, 40])?;
-    f.button(2, &t!("cancel"), [258, 464, 102, 40])?;
-    f.accent(31, &t!("save"), [372, 464, 106, 40])?;
+    f.label(30, "", [22, 470, 765, 45])?;
+    f.button(32, &t!("reset"), [22, 527, 120, 40])?;
+    f.button(2, &t!("cancel"), [566, 527, 102, 40])?;
+    f.accent(31, &t!("save"), [680, 527, 106, 40])?;
     let loaded = keys::load();
     let mut e = Editor {
         form: f,
@@ -293,6 +311,13 @@ pub(super) fn dialog(
                     }
                 }
                 let keys = controller.as_mut().map_or(&mut *probe, |c| &mut c.keys);
+                if let Some(i) = e.record
+                    && action(i) == keys::HOLD
+                    && let Some(key) = options::mouse_key(&m)
+                {
+                    e.assign(i, Ok(key), keys);
+                    continue;
+                }
                 match m.message {
                     CLOSE => return Ok(false),
                     WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -353,6 +378,7 @@ pub(super) fn dialog(
                         31 if IsWindowEnabled(e.form.child(31)) != 0
                             && e.check(keys, live, true) =>
                         {
+                            tray::apply_icon(owner.h, e.draft.transparent_tray);
                             if let Some(c) = controller.as_mut() {
                                 c.update_settings(e.draft.settings.clone())?;
                                 c.warning = None;

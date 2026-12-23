@@ -42,6 +42,7 @@ struct Cycle {
     waiting: bool,
     entered: bool,
     away: Option<u64>,
+    arrived: Option<u64>,
 }
 #[derive(Debug, PartialEq)]
 enum Action {
@@ -50,6 +51,22 @@ enum Action {
     CheckHide,
 }
 impl Cycle {
+    // Only hidden windows need a dwell timer. A visible window must cancel
+    // a pending hide immediately on re-entry, even with a long reveal delay.
+    fn waiting_to_reveal(
+        &mut self,
+        now: u64,
+        hidden: bool,
+        inside: bool,
+        rule: &Preferences,
+    ) -> bool {
+        if !hidden || !inside || rule.latch {
+            self.arrived = None;
+            return hidden && inside && rule.latch;
+        }
+        let start = *self.arrived.get_or_insert(now);
+        now - start < u64::from(rule.reveal_ms)
+    }
     fn sample(
         &mut self,
         ms: u64,
@@ -147,6 +164,7 @@ impl Controller {
         if self.a.whole && self.a.was_minimized {
             self.a.reveal()?
         }
+        self.a.configure_visuals(&self.settings)?;
         if auto_hide {
             self.mode(Some(self.settings.mode))?;
         }
@@ -166,6 +184,7 @@ impl Controller {
     pub fn grace(&mut self, ms: u64) {
         self.grace_until = self.ms() + ms;
         self.cycle.away = None;
+        self.cycle.arrived = None;
     }
     fn ms(&self) -> u64 {
         self.clock.elapsed().as_millis() as u64
@@ -180,7 +199,7 @@ impl Controller {
         if self.pending_show.is_some() {
             return Ok(());
         }
-        if self.a.whole && self.a.hidden {
+        if self.a.whole && self.a.hidden && !self.a.alpha_hide {
             self.a.queue_show()?;
             self.pending_show = Some(Instant::now());
             Ok(())
@@ -226,6 +245,9 @@ impl Controller {
         {
             self.mode(None)?;
         }
+        self.cycle.arrived = None;
+        self.last_cursor = None;
+        self.a.configure_visuals(&next)?;
         self.settings = next;
         Ok(())
     }
@@ -297,7 +319,10 @@ impl Controller {
     }
     pub fn idle_with(&mut self, events: bool, position: impl FnOnce() -> Option<POINT>) -> bool {
         let now = self.ms();
-        if self.pending_show.is_some() || self.placement_since.is_some() {
+        if self.pending_show.is_some()
+            || self.placement_since.is_some()
+            || self.cycle.arrived.is_some()
+        {
             return false;
         }
         if now >= self.next_idle_check {
@@ -322,7 +347,8 @@ impl Controller {
         overlay: bool,
         position: impl FnOnce() -> Option<POINT>,
     ) -> Res {
-        if paused {
+        if paused || overlay {
+            self.cycle.arrived = None;
             self.next_idle_check = 0;
         }
         check(!self.guard.exited()?, "guard_exited")?;
@@ -336,6 +362,7 @@ impl Controller {
             let Some(b) = self.a.sample_geometry()? else {
                 // A frame transition can briefly change IsZoomed. Suspend actions
                 // rather than ending the lease on a single timer sample.
+                self.cycle.arrived = None;
                 let since = self.placement_since.get_or_insert_with(Instant::now);
                 if since.elapsed().as_millis() < 300 {
                     return self.heartbeat();
@@ -403,9 +430,14 @@ impl Controller {
     fn hover(&mut self, b: Rect, position: Option<POINT>) -> Res {
         let Some(pt) = position else {
             self.last_cursor = None;
+            self.cycle.arrived = None;
             return Ok(());
         };
-        let inside = self.a.inside(b, pt.x, pt.y)?;
+        let inside = self.a.inside(b, pt.x, pt.y)?
+            || (!self.a.hidden
+                && self.cycle.entered
+                && self.settings.margin_px > 0
+                && self.a.near(b, pt.x, pt.y, self.settings.margin_px)?);
         // SAFETY: hit testing only. GA_ROOT deliberately excludes owned popups.
         let hit = self.cycle.waiting
             && inside
@@ -414,6 +446,12 @@ impl Controller {
         let grace = !self.a.hidden && now < self.grace_until;
         // A cursor observed during grace has not yet driven the cycle.
         self.last_cursor = (!grace).then_some((pt.x, pt.y));
+        if self
+            .cycle
+            .waiting_to_reveal(now, self.a.hidden, inside, &self.settings)
+        {
+            return Ok(());
+        }
         match self.cycle.sample(
             now,
             grace,
@@ -422,7 +460,10 @@ impl Controller {
             self.a.hidden,
             self.settings.hover_ms,
         ) {
-            Action::Reveal => self.reveal(),
+            Action::Reveal => {
+                self.cycle.arrived = None;
+                self.reveal()
+            }
             Action::CheckHide if !self.a.busy() => self.a.show(false),
             _ => Ok(()),
         }
@@ -451,6 +492,26 @@ mod tests {
         assert_eq!(h.sample(7499, false, 500, false), Action::None);
         assert_eq!(h.sample(7500, false, 500, false), Action::CheckHide);
         assert_eq!(h, Hold::Idle);
+    }
+    #[test]
+    fn hover_dwell_cancels_on_exit_and_latch_blocks_return() {
+        let mut c = Cycle::default();
+        let mut rule = Preferences {
+            reveal_ms: 150,
+            ..Preferences::default()
+        };
+        assert!(c.waiting_to_reveal(0, true, true, &rule));
+        assert!(c.waiting_to_reveal(149, true, true, &rule));
+        assert!(!c.waiting_to_reveal(150, true, false, &rule));
+        assert!(c.waiting_to_reveal(200, true, true, &rule));
+        assert!(!c.waiting_to_reveal(350, true, true, &rule));
+        assert!(!c.waiting_to_reveal(351, false, true, &rule));
+        rule.latch = true;
+        assert!(c.waiting_to_reveal(5000, true, true, &rule));
+        assert!(c.waiting_to_reveal(9999, true, true, &rule));
+        rule.latch = false;
+        rule.reveal_ms = 0;
+        assert!(!c.waiting_to_reveal(10000, true, true, &rule));
     }
     #[test]
     fn hover_accepts_zero_and_custom_delay() {

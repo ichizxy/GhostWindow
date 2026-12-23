@@ -6,9 +6,11 @@ use group::Group;
 use std::cell::Cell;
 use view::View;
 
+mod catalog;
 mod group;
 mod learn;
 pub(super) mod paint;
+mod settings;
 mod view;
 const RELOAD: u32 = WM_APP + 36;
 const REPAINT: u32 = WM_APP + 37;
@@ -20,6 +22,12 @@ pub(crate) fn caption(h: HWND) -> String {
 }
 fn error(e: &str) -> String {
     match e {
+        "switcher" => t!("switcher_error").into_owned(),
+        "profile_config" => t!("profile_config").into_owned(),
+        "profile_save" => t!("save_error").into_owned(),
+        "invalid_margin" => t!("margin_error").into_owned(),
+        "opacity" | "opacity_changed" => t!("layer_error").into_owned(),
+        "invalid_opacity" => t!("opacity_error").into_owned(),
         "invalid_delay" => t!("delay_range").into_owned(),
         "select_first" => t!("select_first").into_owned(),
         "restore_failed" => t!("restore_retry").into_owned(),
@@ -33,6 +41,14 @@ fn error(e: &str) -> String {
 struct Panel {
     group: RefCell<Group>,
     drag: Cell<Option<(isize, POINT, Rect)>>,
+    scene: Cell<Option<paint::Scene>>,
+}
+// WM_DRAWITEM can reenter while Group is mutably borrowed. Only share
+// the geometry snapshot, never the controller or the DWM registration.
+fn with_scene<T: Default>(owner: HWND, f: impl FnOnce(&Cell<Option<paint::Scene>>) -> T) -> T {
+    // SAFETY: same form slot and lifetime as message(); never escape Panel.
+    let panel = unsafe { (GetWindowLongPtrW(owner, 0) as *const Panel).as_ref() };
+    panel.map(|p| f(&p.scene)).unwrap_or_default()
 }
 struct Installed(HWND);
 impl Drop for Installed {
@@ -81,13 +97,21 @@ pub(super) fn message(h: HWND, m: u32, w: usize, l: isize) -> Option<isize> {
         return Some(0);
     }
     let id = m - ipc::BASE;
-    let i = g
-        .items
-        .iter()
-        .position(|entry| entry.c.a.token == w as i64)?;
+    let token = if id == ipc::SET_RULE {
+        w as u32 as i64
+    } else {
+        w as i64
+    };
+    let i = g.items.iter().position(|entry| entry.c.a.token == token)?;
     let c = &g.items[i].c;
     if id == ipc::GET_RULE {
+        if l == 1 {
+            return Some(c.settings.options() as isize);
+        }
         return Some(c.settings.packed().unwrap_or(0));
+    }
+    if id == ipc::TASKBAR && c.a.no_switcher {
+        return Some(8);
     }
     if id == ipc::HOLDING {
         return Some(1 + c.holding() as isize);
@@ -112,7 +136,17 @@ pub(super) fn message(h: HWND, m: u32, w: usize, l: isize) -> Option<isize> {
             view::show(h, l == 1);
             Ok(())
         }
-        ipc::SET_RULE => Preferences::unpack(l).and_then(|s| g.rule(i, s)),
+        ipc::SET_RULE => {
+            let extra = (w >> 32) as u32;
+            let options = if extra == 0 {
+                c.settings.options()
+            } else {
+                extra
+            };
+            Preferences::unpack(l)
+                .and_then(|s| s.with_options(options))
+                .and_then(|s| g.rule(i, s))
+        }
         ipc::RELEASE => g.release(i),
         _ => g.items[i].drive(id, l),
     };
@@ -141,7 +175,7 @@ pub(super) fn message(h: HWND, m: u32, w: usize, l: isize) -> Option<isize> {
 }
 
 pub fn manage(initial: &[(u32, isize)]) -> Res {
-    let f = view::form()?;
+    let (f, mut v) = view::form()?;
     let mut g = match Group::new(f.h) {
         Ok(g) => g,
         Err(e) if initial.is_empty() && e == "hotkey_config" => {
@@ -158,11 +192,13 @@ pub fn manage(initial: &[(u32, isize)]) -> Res {
             a.probe()?;
         }
         let title = caption(hwnd as HWND);
-        g.add(a, title, g.config.settings.clone())?;
+        let rule = g.preset(&a);
+        g.add(a, title, rule)?;
     }
     let panel = Panel {
         group: RefCell::new(g),
         drag: Cell::new(None),
+        scene: Cell::new(None),
     };
     // SAFETY: manager's class reserves one pointer-sized slot, with Panel
     // stable until Installed detaches it on every return path.
@@ -171,7 +207,6 @@ pub fn manage(initial: &[(u32, isize)]) -> Res {
     }
     let _guard = Installed(f.h);
     let _tray = tray::Tray::install(f.h);
-    let mut v = View::default();
     f.show();
     v.reset(&f, &panel.group.borrow());
     // SAFETY: Installed clears the discovery marker before the panel drops.
@@ -257,6 +292,49 @@ fn action(f: &Form, p: &Panel, v: &mut View, id: i32) -> Res<bool> {
     let h = v.selected;
     let mut g = p.group.borrow_mut();
     match id {
+        30 => {
+            v.read(f)?;
+            let old = v.rule.clone();
+            if settings::advanced(f, &mut g, &mut v.rule)? {
+                return Ok(true);
+            }
+            if let Some(i) = g.index(h)
+                && v.rule != old
+            {
+                g.rule(i, v.rule.clone())?;
+                v.refilter(f, &g);
+            }
+            return Ok(false);
+        }
+        31 => {
+            let selected = g
+                .index(h)
+                .map(|i| g.items[i].c.a.image.clone())
+                .or_else(|| {
+                    v.rows
+                        .iter()
+                        .find(|r| r.a.hwnd == h)
+                        .map(|r| r.a.image.clone())
+                });
+            if selected.is_some() {
+                v.read(f)?;
+            }
+            let previous = selected
+                .as_deref()
+                .and_then(|path| crate::profiles::find(&g.profiles, path))
+                .cloned();
+            if settings::profiles_dialog(f, &mut g, selected, &v.rule)? {
+                return Ok(true);
+            }
+            if g.index(h).is_none()
+                && previous.is_some_and(|p| crate::profiles::find(&g.profiles, &p.path).is_none())
+            {
+                v.load(f, &g);
+            } else {
+                v.display(f, &g);
+            }
+            return Ok(false);
+        }
         12 => {
             v.reset(f, &g);
             return Ok(false);
@@ -331,7 +409,7 @@ fn action(f: &Form, p: &Panel, v: &mut View, id: i32) -> Res<bool> {
             15 | 20 => apply(f, v, &mut g, i, id == 15)?,
             22 => w.drive(ipc::SHOW, w.c.a.hidden as isize)?,
             23 => w.drive(ipc::PIN, (!source::top(h)) as isize)?,
-            24 => w.drive(ipc::TASKBAR, w.c.a.no_tab as isize)?,
+            24 if !w.c.a.no_switcher => w.drive(ipc::TASKBAR, w.c.a.no_tab as isize)?,
             26 if w.c.a.cropped() => {
                 w.c.safe()
                     .and_then(|_| w.c.full())
@@ -392,8 +470,10 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
         }
         let mut id = (m.wParam & 65535) as i32;
         let mut dirty = false;
+        let mut attached_selection = false;
         // SAFETY: dispatch and control queries are confined to the owner thread.
         unsafe {
+            paint::hover(f.h, &m);
             if p.drag.get().is_some() && GetCapture() != f.child(25) {
                 p.drag.set(None);
             }
@@ -433,6 +513,10 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                 }
             }
             let recording = v.recording;
+            if recording && let Some(key) = options::mouse_key(&m) {
+                record(f, v, Ok(key));
+                continue;
+            }
             if recording
                 && matches!(
                     m.message,
@@ -455,6 +539,24 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                 continue;
             }
             match m.message {
+                WM_KEYDOWN
+                    if !recording
+                        && m.wParam == b'F' as usize
+                        && GetKeyState(VK_CONTROL as i32) < 0 =>
+                {
+                    SetFocus(f.child(9));
+                    SendMessageW(
+                        f.child(9),
+                        windows_sys::Win32::UI::Controls::EM_SETSEL,
+                        0,
+                        -1,
+                    );
+                    continue;
+                }
+                WM_KEYDOWN if m.hwnd == f.child(9) && m.wParam == VK_ESCAPE as usize => {
+                    set(f.child(9), "");
+                    continue;
+                }
                 WM_TIMER if m.hwnd == f.h => {
                     let mut g = p.group.borrow_mut();
                     dirty = g.tick(
@@ -465,6 +567,16 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                             p.drag.get().map(|d| d.0)
                         },
                     );
+                    let count = g.items.len();
+                    if !recording && p.drag.get().is_none() && g.scan() {
+                        attached_selection =
+                            g.items.get(count).is_some_and(|w| w.c.a.hwnd == v.selected);
+                        dirty = true;
+                        set(
+                            f.child(76),
+                            &g.warning.as_deref().map(error).unwrap_or_default(),
+                        );
+                    }
                     if std::time::Instant::now() >= next_preview {
                         v.preview(f, &g);
                         next_preview =
@@ -493,7 +605,7 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                         f.child(11),
                         LB_SETITEMHEIGHT,
                         0,
-                        scale(65, GetDpiForWindow(f.h) as i32) as isize,
+                        scale(view::ROW_HEIGHT, GetDpiForWindow(f.h) as i32) as isize,
                     );
                     v.forget_preview();
                     dirty = true;
@@ -582,13 +694,55 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                 }
                 ACT if m.hwnd == f.h => {
                     let code = m.wParam >> 16;
-                    if id == 29 && code == CBN_SELCHANGE as usize {
-                        let index = SendMessageW(f.child(29), CB_GETCURSEL, 0, 0) as usize;
+                    if matches!(id, 29 | 34) && code == 0 {
+                        catalog::menu(f, id, v.order);
+                        continue;
+                    }
+                    if matches!(id, 37 | 38) && code == 0 {
+                        v.focus_crop(f, &p.group.borrow(), id == 38);
+                        continue;
+                    }
+                    if id == 80 && code == 0 {
+                        SetFocus(f.child(9));
+                        continue;
+                    }
+                    if id == 36 && code == 0 {
+                        let g = p.group.borrow();
+                        if !caption(f.child(9)).is_empty() {
+                            set(f.child(9), "");
+                        } else if v.active_only {
+                            v.active_only = false;
+                            v.refilter(f, &g);
+                        } else {
+                            v.reset(f, &g);
+                        }
+                        SetFocus(f.child(9));
+                        continue;
+                    }
+                    if id == 35 && code == 0 {
+                        set(f.child(9), "");
+                        SetFocus(f.child(9));
+                        continue;
+                    }
+                    if matches!(id, 32 | 33) && code == 0 {
+                        v.active_only = id == 33;
+                        v.refilter(f, &p.group.borrow());
+                        continue;
+                    }
+                    if (catalog::SORT..catalog::LANGUAGE).contains(&id) {
+                        if let Some(order) = catalog::Order::ALL.get((id - catalog::SORT) as usize)
+                        {
+                            v.order = *order;
+                            v.refilter(f, &p.group.borrow());
+                        }
+                        continue;
+                    }
+                    if id >= catalog::LANGUAGE {
+                        let index = (id - catalog::LANGUAGE) as usize;
                         let Some(language) = crate::i18n::LANGUAGES.get(index) else {
                             continue;
                         };
                         if crate::i18n::set(&language.tag).is_err() {
-                            view::select_language(f);
                             set(f.child(76), &t!("language_error"));
                             continue;
                         }
@@ -605,8 +759,7 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                     }
                     if id == 9 && code == EN_CHANGE as usize {
                         let g = p.group.borrow();
-                        v.list(f, &g);
-                        v.load(f, &g);
+                        v.refilter(f, &g);
                         continue;
                     }
                     if id == 11 {
@@ -622,7 +775,7 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                             continue;
                         }
                         id = 28;
-                    } else if code != 0 || matches!(id, 9 | 52 | 25) {
+                    } else if code != 0 || matches!(id, 9 | 52 | 53 | 25) {
                         continue;
                     }
                 }
@@ -658,7 +811,7 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                     v.rows = picker::rows();
                 }
                 v.list(f, &g);
-                if old != v.selected || reload {
+                if old != v.selected || reload || attached_selection {
                     v.load(f, &g)
                 } else {
                     v.display(f, &g);

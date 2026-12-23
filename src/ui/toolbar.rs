@@ -56,6 +56,9 @@ impl Bridge<'_> {
         if id == ipc::HOLD && l == 1 && c.keys.id(keys::HOLD) == 0 {
             return Some(3);
         }
+        if id == ipc::TASKBAR && c.a.no_switcher {
+            return Some(8);
+        }
         if id == ipc::MOVE && c.a.maximized() {
             return Some(4);
         }
@@ -162,7 +165,7 @@ fn toolbar(h: HWND, show: bool) {
         }
     }
 }
-type BarState = [bool; 8];
+type BarState = [bool; 9];
 fn update(f: &Form, c: &Controller, previous: &mut Option<BarState>) {
     // SAFETY: local toolbar. Keep the initial pre-show layout and refresh
     // after reopening; folded sessions don't need source style queries.
@@ -179,6 +182,7 @@ fn update(f: &Form, c: &Controller, previous: &mut Option<BarState>) {
         c.holding(),
         c.settings.mode == Mode::Hold,
         a.maximized(),
+        a.no_switcher,
     ];
     let old = previous.replace(state);
     if old == Some(state) {
@@ -212,10 +216,10 @@ fn update(f: &Form, c: &Controller, previous: &mut Option<BarState>) {
             },
         );
     }
-    if changed(3) {
+    if changed(3) || changed(8) {
         set(
             f.child(16),
-            &if a.no_tab {
+            &if a.no_tab || a.no_switcher {
                 t!("taskbar")
             } else {
                 t!("taskbar_on")
@@ -224,6 +228,9 @@ fn update(f: &Form, c: &Controller, previous: &mut Option<BarState>) {
     }
     // SAFETY: live buttons.
     unsafe {
+        if changed(8) {
+            EnableWindow(f.child(16), (!a.no_switcher) as i32);
+        }
         if changed(7) {
             EnableWindow(f.child(DRAG), (!state[7]) as i32);
         }
@@ -495,7 +502,7 @@ fn pump(f: &Form, bridge: &Bridge, last: &mut Option<BarState>, watch: &events::
                                 c.command(ipc::SHOW, on as isize)?;
                             }
                             AUTO if ready(&c.a) => c.toggle_auto()?,
-                            16 => {
+                            16 if !c.a.no_switcher => {
                                 let on = c.a.no_tab;
                                 c.command(ipc::TASKBAR, on as isize)?;
                             }
