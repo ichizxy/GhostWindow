@@ -4,7 +4,9 @@
 
 **Turn a desktop window into a ghost.** Hover where the window was to bring it back. Move away and it hides automatically. Prefer the keyboard? Hold a hotkey to show the window and release it to hide it.
 
-For example, crop your music player down to its playback controls and click **Pin** to keep them on top. Hover over that spot, click **Next**, then move away. The controls disappear while the music keeps playing.
+![Hover demo: move back to the playback controls, skip to the next track, then move away to hide the controls](doc/images/hover.gif)
+
+*Illustration: [crop your music player](#crop-a-window) to its controls, click **Pin** and enable **On hover**. Skip a track and move away. The controls disappear while the music keeps playing.*
 
 Each window has its own trigger and hide delay. GhostA2 lets you click and type directly in the original window, even when cropped. It never scales the content or suspends the app.
 
@@ -30,6 +32,10 @@ Press **F1** or click **Guide** for examples. On the last page, **Copy for AI** 
 
 Select another window to add it. Windows from the same app can have separate rules. Managed windows appear first. A green dot means the rule is active; a gray dot means the window is always visible or manually hidden.
 
+![GhostA2 panel with On hover for Project notes and Hold to show for Music player](doc/images/panel-en-US.png)
+
+*Panel screenshot with test windows: Project notes hides 300 ms after the pointer leaves. Hold Alt to show the 580 × 128 crop of the music player. It hides 180 ms after you release the key.*
+
 | Goal | Action |
 |---|---|
 | Keep a rule for this session without starting it | Click **Save rule** before switching windows. |
@@ -50,6 +56,8 @@ Click the key box and press and release a key or shortcut. For example, record A
 In **Defaults**, click to record or right-click to paste. Other shortcuts require Ctrl, Alt or Shift plus a letter, top-row digit or F1–F11. **Auto-hide** toggles the rule; it is not the hold key. Show/hide, auto-hide, pin and taskbar shortcuts affect the selected managed window. A conflict with the release shortcut or active hold combination prevents management. A conflicting toolbar shortcut prevents hiding the panel.
 
 ## Crop a window
+
+![Crop illustration: drag across a 580 × 128 area of the music player and release to keep just the playback controls](doc/images/crop.gif)
 
 1. Click **Crop area** or double-click an unmanaged window. Drag over the original window to select at least **16 × 16 physical pixels**. The inside stays live and the outside dims. Press Esc or right-click to cancel. Canceling the first selection releases the window.
 2. Release the mouse. If prompted, **Yes** removes the title bar and borders; **No** keeps the frame. Treating an unreadable window shape as rectangular can lose its original shape. Cancel if unsure.
