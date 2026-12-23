@@ -1,8 +1,12 @@
-# GhostA2 for Windows
+# GhostWindow · Auto-hide for Windows apps
 
 [简体中文](README.md) · English · [Download for Windows x64](https://github.com/ichizxy/GhostWindow/releases/latest)
 
-Show a window when the pointer enters its area, or keep it visible only while you hold a key. Use the entire window or crop it to a small region. GhostA2 works directly on the original window. It does not scale the content or suspend the app.
+**Turn a desktop window into a ghost.** Hover where the window was to bring it back. Move away and it hides automatically. Prefer the keyboard? Hold a hotkey to show the window and release it to hide it.
+
+For example, crop your music player down to its playback controls and click **Pin** to keep them on top. Hover over that spot, click **Next**, then move away. The controls disappear while the music keeps playing.
+
+Each window has its own trigger and hide delay. GhostA2 lets you click and type directly in the original window, even when cropped. It never scales the content or suspends the app.
 
 [Quick start](#quick-start) · [Crop a window](#crop-a-window) · [Recovery](#recovery) · [Command line](#command-line) · [Build and test](#build-and-test)
 
