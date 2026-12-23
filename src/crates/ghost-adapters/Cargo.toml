@@ -1,8 +1,0 @@
-[package]
-name = "ghost-adapters"
-version.workspace = true
-edition.workspace = true
-publish.workspace = true
-
-[dependencies]
-ghost-core.workspace = true

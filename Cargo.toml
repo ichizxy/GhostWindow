@@ -1,21 +1,43 @@
-[workspace]
-resolver = "3"
-members = ["src/apps/*", "src/crates/*", "tests"]
-exclude = ["参考项目"]
-
-[workspace.package]
-version = "0.1.0"
+[package]
+name = "ghost-a2"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
-[workspace.dependencies]
-ghost-core = { path = "src/crates/ghost-core" }
-ghost-win32 = { path = "src/crates/ghost-win32" }
-ghost-capture = { path = "src/crates/ghost-capture" }
-ghost-render = { path = "src/crates/ghost-render" }
-ghost-window = { path = "src/crates/ghost-window" }
-ghost-sensor = { path = "src/crates/ghost-sensor" }
-ghost-input = { path = "src/crates/ghost-input" }
-ghost-process = { path = "src/crates/ghost-process" }
-ghost-protocol = { path = "src/crates/ghost-protocol" }
-ghost-adapters = { path = "src/crates/ghost-adapters" }
+[workspace]
+
+[build-dependencies]
+serde_json = "1"
+
+[[bin]]
+name = "GhostA2"
+path = "src/main.rs"
+
+[dependencies]
+rust-i18n = "4.2.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+strip = true
+lto = "thin"

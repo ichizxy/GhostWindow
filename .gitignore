@@ -1,4 +1,11 @@
 /target/
+/release/
+/runtime/
+/tests/__pycache__/
+/archive/
+/window-lab/
+/freeze-lab/
+/work/
 /参考项目/
 /.local/
 .vs/
@@ -12,5 +19,3 @@
 *.log
 .env
 .env.*
-
-/work/
