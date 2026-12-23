@@ -1,14 +1,16 @@
-# GhostWindow · Auto-hide for Windows apps
+# GhostWindow · Auto-hide and interactive window cropping for Windows
 
 [简体中文](README.md) · English · [Download for Windows x64](https://github.com/ichizxy/GhostWindow/releases/latest)
 
-**Turn a desktop window into a ghost.** Hover where the window was to bring it back. Move away and it hides automatically. Prefer the keyboard? Hold a hotkey to show the window and release it to hide it.
+**Auto-hide a window when the mouse leaves. Hover over the same spot to bring it back.** No need to dock it at the screen edge. Prefer the keyboard? Hold a hotkey to show the window and release it to hide it.
+
+Use the whole window or draw a rectangle around the part you need. **Only that region responds to hover after cropping.** You can still click, scroll and type directly in the original window.
 
 ![Hover demo: move back to the playback controls, skip to the next track, then move away to hide the controls](doc/images/hover.gif)
 
 *Illustration: [crop your music player](#crop-a-window) to its controls, click **Pin** and enable **On hover**. Skip a track and move away. The controls disappear while the music keeps playing.*
 
-Each window has its own trigger and hide delay. GhostA2 lets you click and type directly in the original window, even when cropped. It never scales the content or suspends the app.
+GhostA2 keeps the original scale and leaves the app running. Set a separate trigger, hotkey and hide delay for each window, even for multiple windows from the same app.
 
 [Quick start](#quick-start) · [Crop a window](#crop-a-window) · [Recovery](#recovery) · [Command line](#command-line) · [Build and test](#build-and-test)
 
