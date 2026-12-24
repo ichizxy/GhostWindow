@@ -1,4 +1,5 @@
 use super::*;
+use keys::TrayMode;
 use windows_sys::Win32::System::{DataExchange::*, Memory::*};
 
 pub(super) fn paste(h: HWND, name: &str) -> Res<String> {
@@ -45,8 +46,16 @@ pub(super) fn combo(v: u32) -> String {
     }
     s
 }
+pub(super) const ALLOW_FREEZE: i32 = 101;
+pub(super) const HIDE_TRAY: i32 = 205;
+pub(super) enum Scope {
+    Standalone,
+    Group { freezing: bool },
+}
 struct Editor {
     form: Form,
+    tray_was_hidden: bool,
+    freeze_locked: bool,
     draft: keys::Config,
     record: Option<usize>,
     modifier_mask: u32,
@@ -61,13 +70,41 @@ pub(super) fn read_ms(input: HWND) -> Res<u32> {
     keys::delay(&String::from_utf16_lossy(&buf[..n as usize]))
 }
 impl Editor {
+    fn show_restart_option(&self) {
+        // SAFETY: only toggle the child of this settings dialog.
+        unsafe {
+            ShowWindow(
+                self.form.child(100),
+                if options::checked(&self.form, ALLOW_FREEZE) {
+                    SW_SHOWNA
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+    }
     fn reset_delays(&self) {
         set(
             self.form.child(58),
             &self.draft.settings.reveal_ms.to_string(),
         );
         options::load(&self.form, &self.draft.settings);
-        options::mark(&self.form, 98, self.draft.transparent_tray);
+        // SAFETY: indices correspond to the three tray choices below.
+        unsafe {
+            SendMessageW(
+                self.form.child(98),
+                CB_SETCURSEL,
+                self.draft.tray() as usize,
+                0,
+            );
+        }
+        options::mark(
+            &self.form,
+            ALLOW_FREEZE,
+            self.freeze_locked || self.draft.freeze_enabled,
+        );
+        options::mark(&self.form, 100, self.draft.confirm_restart);
+        self.show_restart_option();
         set(
             self.form.child(52),
             &self.draft.settings.hover_ms.to_string(),
@@ -135,6 +172,25 @@ impl Editor {
         set(label, &notice);
         // SAFETY: owned live child.
         unsafe {
+            let hidden = self.draft.tray() == TrayMode::Hidden;
+            let hint = self.form.child(204);
+            let explain = hidden && notice.is_empty();
+            if explain {
+                set(
+                    hint,
+                    &t!("tray_recover", key = &self.draft.bindings["toolbar"]),
+                );
+            }
+            ShowWindow(label, if explain { SW_HIDE } else { SW_SHOWNA });
+            ShowWindow(hint, if explain { SW_SHOWNA } else { SW_HIDE });
+            set(
+                self.form.child(31),
+                &if hidden && !self.tray_was_hidden {
+                    t!("save_hide_tray")
+                } else {
+                    t!("save")
+                },
+            );
             let hold = self.draft.settings.mode == Mode::Hold;
             for (id, checked) in [(50, !hold), (51, hold)] {
                 SendMessageW(self.form.child(id), BM_SETCHECK, checked as usize, 0);
@@ -149,7 +205,9 @@ impl Editor {
         self.modifier_mask = 0;
         let result = (|| {
             if commit {
-                self.draft.transparent_tray = options::checked(&self.form, 98);
+                self.draft.freeze_enabled =
+                    self.freeze_locked || options::checked(&self.form, ALLOW_FREEZE);
+                self.draft.confirm_restart = options::checked(&self.form, 100);
                 self.draft.settings.reveal_ms = read_ms(self.form.child(58))?;
                 options::read(&self.form, &mut self.draft.settings)?;
                 self.draft.settings.hover_ms = read_ms(self.form.child(52))?;
@@ -180,28 +238,69 @@ impl Editor {
     }
 }
 
-pub(super) fn open(owner: &Form, controller: Option<&mut Controller>) -> Res<bool> {
+pub(super) fn open(
+    owner: &Form,
+    controller: Option<&mut Controller>,
+    hide_tray: bool,
+) -> Res<bool> {
     let mut probe = Keys::new(owner.h);
-    dialog(owner, controller, &mut probe, false, || {})
+    dialog(
+        owner,
+        controller,
+        &mut probe,
+        Scope::Standalone,
+        hide_tray,
+        || {},
+    )
 }
 pub(super) fn dialog(
     owner: &Form,
     mut controller: Option<&mut Controller>,
     probe: &mut Keys,
-    group: bool,
+    scope: Scope,
+    hide_tray: bool,
     mut peers: impl FnMut(),
 ) -> Res<bool> {
+    let group = matches!(scope, Scope::Group { .. });
     let live = controller.is_some() || group;
+    // Keep recovery and the saved switch consistent until all freeze leases end.
+    let freeze_locked = matches!(scope, Scope::Group { freezing: true });
     let f = Form::new(&t!("settings_title"), owner.h, 810, 578, None)?;
     options::surface(&f)?;
     options::section(&f, 200, &t!("display_rule"), [22, 12, 442, 32])?;
     options::section(&f, 201, &t!("shortcuts_heading"), [22, 216, 442, 30])?;
     options::section(&f, 202, &t!("advanced"), [515, 12, 270, 32])?;
-    options::section(&f, 203, &t!("tray_heading"), [515, 364, 270, 30])?;
+    options::section(&f, 203, &t!("global_heading"), [515, 342, 270, 30])?;
     options::section(&f, 210, "", [492, 20, 1, 448])?;
     options::section(&f, 211, "", [22, 516, 765, 1])?;
     options::fields(&f, 515, 53)?;
-    options::check_box(&f, 98, &t!("transparent_tray"), [515, 396, 270, 34])?;
+    f.label(102, &t!("tray_label"), [515, 379, 87, 28])?;
+    let tray_choice = f.add(
+        98,
+        "",
+        [603, 372, 182, 158],
+        "COMBOBOX",
+        WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+    )?;
+    for text in [t!("tray_normal"), t!("tray_transparent"), t!("tray_hidden")] {
+        // SAFETY: CBS_HASSTRINGS copies each localized label.
+        check(
+            unsafe { SendMessageW(tray_choice, CB_ADDSTRING, 0, wide(&text).as_ptr() as isize) }
+                >= 0,
+            "control",
+        )?;
+    }
+    let title = if freeze_locked {
+        t!("freeze_locked")
+    } else {
+        t!("allow_freeze")
+    };
+    options::check_box(&f, ALLOW_FREEZE, &title, [515, 409, 270, 32])?;
+    // SAFETY: this control belongs to the current editor.
+    unsafe {
+        EnableWindow(f.child(ALLOW_FREEZE), (!freeze_locked) as i32);
+    }
+    options::check_box(&f, 100, &t!("confirm_restart"), [543, 443, 244, 32])?;
     f.label(59, &t!("enter_delay"), [190, 56, 96, 26])?;
     options::number(&f, 58, 292, 52, 100)?;
     f.label(60, &t!("ms"), [404, 56, 64, 26])?;
@@ -242,17 +341,23 @@ pub(super) fn dialog(
             f.button(20 + i as i32, &t!("clear"), [390, y - 6, 88, 32])?;
         }
     }
-    f.label(30, "", [22, 470, 765, 45])?;
+    f.label(30, "", [22, 477, 765, 38])?;
+    options::section(&f, 204, "", [22, 477, 765, 35])?;
     f.button(32, &t!("reset"), [22, 527, 120, 40])?;
-    f.button(2, &t!("cancel"), [566, 527, 102, 40])?;
-    f.accent(31, &t!("save"), [680, 527, 106, 40])?;
+    f.button(2, &t!("cancel"), [534, 527, 102, 40])?;
+    f.accent(31, &t!("save"), [648, 527, 138, 40])?;
     let loaded = keys::load();
     let mut e = Editor {
         form: f,
+        tray_was_hidden: tray::mode(owner.h) == TrayMode::Hidden,
+        freeze_locked,
         draft: loaded.clone().unwrap_or_default(),
         record: None,
         modifier_mask: 0,
     };
+    if hide_tray {
+        e.draft.set_tray(TrayMode::Hidden);
+    }
     e.reset_delays();
     if let Err(err) = loaded {
         e.render(Some(&err));
@@ -269,7 +374,9 @@ pub(super) fn dialog(
     unsafe {
         EnableWindow(owner.h, 0);
         e.form.show();
-        SetFocus(e.form.child(if e.draft.settings.mode == Mode::Hold {
+        SetFocus(e.form.child(if hide_tray {
+            98
+        } else if e.draft.settings.mode == Mode::Hold {
             51
         } else {
             50
@@ -355,6 +462,17 @@ pub(super) fn dialog(
                         }
                     }
                     ACT if m.hwnd == h => match m.wParam & 65535 {
+                        98 if m.wParam >> 16 == CBN_SELCHANGE as usize => {
+                            let mode = match SendMessageW(tray_choice, CB_GETCURSEL, 0, 0) {
+                                0 => TrayMode::Normal,
+                                1 => TrayMode::Transparent,
+                                2 => TrayMode::Hidden,
+                                _ => continue,
+                            };
+                            e.draft.set_tray(mode);
+                            e.check(keys, live, false);
+                        }
+                        id if id == ALLOW_FREEZE as usize => e.show_restart_option(),
                         50 | 51 => {
                             e.draft.settings.mode = if m.wParam & 65535 == 51 {
                                 Mode::Hold
@@ -378,7 +496,7 @@ pub(super) fn dialog(
                         31 if IsWindowEnabled(e.form.child(31)) != 0
                             && e.check(keys, live, true) =>
                         {
-                            tray::apply_icon(owner.h, e.draft.transparent_tray);
+                            tray::apply_icon(owner.h, e.draft.tray());
                             if let Some(c) = controller.as_mut() {
                                 c.update_settings(e.draft.settings.clone())?;
                                 c.warning = None;

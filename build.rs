@@ -1,5 +1,5 @@
-//! Validate translation keys and named arguments before rust-i18n embeds them.
-use std::{collections::BTreeMap, fs, path::Path};
+//! Embed the Windows icon and validate translation keys and named arguments.
+use std::{collections::BTreeMap, env, fs, path::Path};
 
 const DEFAULT: &str = "zh-CN";
 
@@ -28,7 +28,25 @@ fn catalog(path: &Path) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
+fn icon() {
+    println!("cargo:rerun-if-changed=assets/GhostA2.rc");
+    println!("cargo:rerun-if-changed=assets/GhostA2.ico");
+    let target = env::var("TARGET").unwrap();
+    let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join("GhostA2.res");
+    let status = find_msvc_tools::find(&target, "rc.exe")
+        .expect("Windows SDK resource compiler (rc.exe) is required")
+        .current_dir("assets")
+        .args(["/nologo", "/fo"])
+        .arg(&out)
+        .arg("GhostA2.rc")
+        .status()
+        .expect("run rc.exe");
+    assert!(status.success(), "failed to compile GhostA2.ico");
+    println!("cargo:rustc-link-arg-bin=GhostA2={}", out.display());
+}
+
 fn main() {
+    icon();
     println!("cargo:rerun-if-changed=locales");
     println!("cargo:rustc-env=DEFAULT_LOCALE={DEFAULT}");
     let base = catalog(&Path::new("locales").join(format!("{DEFAULT}.json")));

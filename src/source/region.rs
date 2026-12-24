@@ -173,7 +173,7 @@ pub(super) fn clipped_box(data: &[i32], part: Rect, b: Rect) -> Option<Rect> {
         return Some(part);
     }
     let (mut left, mut top, mut right, mut bottom) = (b.w, b.h, 0, 0);
-    for r in data[8..].chunks_exact(4) {
+    for r in data[8..].as_chunks::<4>().0 {
         if r[0] < b.w && r[1] < b.h {
             left = left.min(r[0]);
             top = top.min(r[1]);

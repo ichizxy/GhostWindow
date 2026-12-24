@@ -115,6 +115,8 @@ fn help_is_discoverable_without_creating_runtime_state() {
     }
     for action in [
         "--windows",
+        "--freeze",
+        "--freeze-status",
         "--add",
         "--rule",
         "--profile",
@@ -162,6 +164,7 @@ fn settings_follow_the_executable_not_the_working_directory() {
 #[test]
 fn transparent_tray_is_global_and_default_off() {
     let app = Install::new();
+    assert_eq!(app.query("--tray-icon", 0)["hiddenTray"], false);
     let read = || app.query("--tray-icon", 0)["transparentTray"].clone();
     assert_eq!(read(), false);
     let defaults = app.query("--settings", 0);
@@ -172,6 +175,12 @@ fn transparent_tray_is_global_and_default_off() {
     assert_eq!(read(), true);
     app.query_args(&["--tray-icon", "normal"], 0);
     assert_eq!(read(), false);
+    // A CLI write cannot silently opt the user into hiding the tray.
+    assert_eq!(
+        app.query_args(&["--tray-icon", "hidden"], 1)["error"],
+        "usage"
+    );
+    assert_eq!(app.query("--tray-icon", 0)["hiddenTray"], false);
 }
 
 #[test]
@@ -255,4 +264,76 @@ fn status_preserves_unreadable_recovery_records() {
         json!({"error":"record","pending":true})
     );
     assert_eq!(fs::read_to_string(path).unwrap(), "{");
+}
+
+#[test]
+fn freeze_review_is_separate_from_queries_and_legacy_commands() {
+    let app = Install::new();
+    let help = app.query_args(&["--help", "--json"], 0);
+    let usage = |flag: &str| {
+        help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["usage"].as_str().unwrap().contains(flag))
+            .count()
+    };
+    assert_eq!(usage("--freeze direct ID"), 2);
+    assert_eq!(usage("--freeze job EXE"), 2);
+    let state = usage("--freeze state ID");
+    assert!(matches!(state, 0 | 2));
+    if state == 2 {
+        for c in help["commands"].as_array().unwrap() {
+            let line = c["usage"].as_str().unwrap();
+            if line.contains("--freeze state ID") {
+                assert!(line.starts_with("--freeze state ID"));
+            }
+        }
+    }
+    let reason = if state == 2 {
+        "usage"
+    } else {
+        "freeze_unsupported"
+    };
+    assert_eq!(
+        app.query_args(&["--freeze", "state", "invalid"], 1)["error"],
+        reason
+    );
+    let exe = app.0.join("not a real app.exe");
+    fs::write(&exe, []).unwrap();
+    let plan = app.query_args(&["--freeze", "job", exe.to_str().unwrap()], 0);
+    assert_eq!(plan["method"], "job");
+    assert_eq!(plan["requiresReview"], true);
+    assert_eq!(plan["freezeEnabled"], false);
+    assert_eq!(
+        app.query_args(&["--freeze", "job", exe.to_str().unwrap(), "--review"], 1)["error"],
+        "freeze_disabled"
+    );
+    assert_eq!(plan["target"]["maxMembers"], 1);
+    assert_eq!(plan["target"]["includesChildren"], false);
+    assert_eq!(plan["target"]["isolatedProfile"], false);
+    let chrome = app.0.join("Chrome.EXE");
+    fs::write(&chrome, []).unwrap();
+    let browser = app.query_args(&["--freeze", "job", chrome.to_str().unwrap()], 0);
+    assert_eq!(browser["target"]["isolatedProfile"], true);
+    assert_eq!(browser["target"]["includesChildren"], true);
+    assert_eq!(browser["target"]["maxMembers"], Value::Null);
+    assert_eq!(browser["requiresReview"], true);
+    assert!(plan["risk"].is_string() && plan["warning"].is_string());
+    for args in [
+        &["--freeze", "job", "relative.exe"][..],
+        &["--freeze", "unknown", "id"],
+        &["--add", "id", "--freeze"],
+        &["--freeze", "job", exe.to_str().unwrap(), "--yes"],
+    ] {
+        assert!(app.query_args(args, 1)["error"].is_string());
+    }
+    assert_eq!(app.query("--freeze-status", 0), json!([]));
+    assert_eq!(app.query("--status", 0), json!({"pending":false}));
+    let record = app.0.join("runtime/A2/freeze.91.json");
+    fs::write(&record, b"{}").unwrap();
+    let error = app.query("--status", 1);
+    assert_eq!(error["error"], "freeze_record");
+    assert_eq!(error["pending"], true);
+    assert!(record.exists());
 }

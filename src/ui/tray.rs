@@ -1,6 +1,7 @@
 //! One notification icon owned by the current picker or toolbar, never by
 //! the watchdog or a status query. Its lifetime ends before the form's.
 use super::*;
+use keys::TrayMode;
 use windows_sys::{Win32::UI::Shell::*, core::w};
 
 pub(super) const CALLBACK: u32 = WM_APP + 23;
@@ -14,49 +15,26 @@ pub(super) fn restart_message() -> u32 {
     *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
 }
 
-// Same teal ghost as GhostWindow's tray, self-contained for this binary.
-// 2x2 coverage per pixel, premultiplied BGRA, bottom-up DIB icon resource.
 fn ghost_icon() -> HICON {
-    const SIZE: usize = 32;
-    let mut image = [0u32; 10 + SIZE * SIZE + SIZE];
-    image[..5].copy_from_slice(&[40, 32, 64, 0x00200001, 0]);
-    for y in 0..64i32 {
-        for x in 0..64i32 {
-            let dx = x - x.clamp(14, 49);
-            let dy = y - y.clamp(14, 49);
-            if dx * dx + dy * dy > 14 * 14 {
-                continue;
-            }
-            let head = (x - 32).pow(2) + (y - 30).pow(2) < 18 * 18;
-            let hem = y >= 30 && (15..=49).contains(&x) && y < 52 - ((x - 16) % 16 - 8).abs() / 2;
-            let eyes = (25..=33).contains(&y) && ((23..=27).contains(&x) || (37..=41).contains(&x));
-            image[10 + ((31 - y / 2) * 32 + x / 2) as usize] += if (head || hem) && !eyes {
-                0x3f3c3f3e
-            } else {
-                0x3f001d1c
-            };
-        }
-    }
-    // SAFETY: BITMAPINFOHEADER + 32x32 BGRA pixels + 1bpp AND mask.
-    // The API copies this buffer and returns an unshared icon.
+    // SAFETY: resource 1 in GhostA2.rc is an icon group. Without LR_SHARED
+    // the result belongs to Tray, not to the executable's resource cache.
     unsafe {
-        CreateIconFromResourceEx(
-            image.as_ptr().cast(),
-            size_of_val(&image) as u32,
-            1,
-            0x30000,
+        LoadImageW(
+            GetModuleHandleW(null()),
+            std::ptr::without_provenance(1), // MAKEINTRESOURCEW(1)
+            IMAGE_ICON,
             32,
             32,
             0,
         )
     }
 }
-fn data(h: HWND, icon: HICON) -> NOTIFYICONDATAW {
+fn notification(h: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
     let mut n = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: h,
         uID: 1,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+        uFlags: NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP | if icon.is_null() { 0 } else { NIF_ICON },
         uCallbackMessage: CALLBACK,
         hIcon: icon,
         Anonymous: NOTIFYICONDATAW_0 {
@@ -64,48 +42,87 @@ fn data(h: HWND, icon: HICON) -> NOTIFYICONDATAW {
         },
         ..Default::default()
     };
-    for (to, ch) in n.szTip.iter_mut().zip("Ghost A2".encode_utf16()) {
+    for (to, ch) in n.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
         *to = ch
     }
     n
 }
-const BLANK: *const u16 = w!("GhostA2_TransparentIcon");
-const TRANSPARENT: *const u16 = w!("GhostA2_TransparentTray");
+fn data(h: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    // SAFETY: only the manager installs the extra slot, and its own
+    // status control is read on the UI thread without borrowing Group.
+    let mut tip = "Ghost A2".to_owned();
+    if unsafe { GetWindowLongPtrW(h, 0) } != 0 {
+        let badge = manager::caption(unsafe { GetDlgItem(h, 70) });
+        if !badge.is_empty() {
+            tip.push_str(" · ");
+            tip.push_str(&badge);
+        }
+    }
+    notification(h, icon, &tip)
+}
 
-pub(super) fn apply_icon(h: HWND, on: bool) {
-    // SAFETY: the form owns both icon handles. The title always uses the ghost.
+#[test]
+fn transparent_slot_keeps_interaction_without_supplying_an_image() {
+    let n = notification(null_mut(), null_mut(), "Ghost A2");
+    assert_eq!(n.uFlags, NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP);
+    assert!(n.hIcon.is_null());
+    assert_eq!(n.uCallbackMessage, CALLBACK);
+    assert_eq!(n.szTip[0], 'G' as u16);
+}
+const TRANSPARENT: *const u16 = w!("GhostA2_TransparentTray");
+const HIDDEN: *const u16 = w!("GhostA2_HiddenTray");
+
+pub(super) fn mode(h: HWND) -> TrayMode {
+    // SAFETY: these scalar flags belong to the live tray owner.
     unsafe {
-        if on && !GetPropW(h, BLANK).is_null() {
-            SetPropW(h, TRANSPARENT, 1 as HANDLE);
+        if !GetPropW(h, HIDDEN).is_null() {
+            TrayMode::Hidden
+        } else if !GetPropW(h, TRANSPARENT).is_null() {
+            TrayMode::Transparent
         } else {
-            RemovePropW(h, TRANSPARENT);
+            TrayMode::Normal
+        }
+    }
+}
+pub(super) fn apply_icon(h: HWND, next: TrayMode) {
+    // SAFETY: the form owns the icon. The title always uses the ghost.
+    unsafe {
+        let previous = mode(h);
+        RemovePropW(h, HIDDEN);
+        RemovePropW(h, TRANSPARENT);
+        match next {
+            TrayMode::Transparent => {
+                SetPropW(h, TRANSPARENT, 1 as HANDLE);
+            }
+            TrayMode::Hidden => {
+                SetPropW(h, HIDDEN, 1 as HANDLE);
+            }
+            TrayMode::Normal => {}
+        }
+        // NIM_MODIFY alone cannot clear an old image or remove its slot.
+        if previous != next && previous != TrayMode::Hidden && !GetPropW(h, PROPERTY).is_null() {
+            Shell_NotifyIconW(NIM_DELETE, &data(h, null_mut()));
         }
     }
     restore(h);
 }
 pub(super) struct Tray(HWND, HICON);
 impl Tray {
-    pub fn install(h: HWND) -> Self {
+    pub fn install(h: HWND, can_reopen: bool) -> Self {
         let icon = ghost_icon();
         // SAFETY: h is owned by this UI thread. The property and title bar
         // borrow the icon until Drop, including during Explorer restarts.
         unsafe {
             if !icon.is_null() && SetPropW(h, PROPERTY, icon) != 0 {
                 SendMessageW(h, WM_SETICON, ICON_SMALL as usize, icon as isize);
-                // A monochrome icon with AND=1, XOR=0 preserves every background pixel.
-                let blank = CreateIcon(
-                    GetModuleHandleW(null()),
-                    32,
-                    32,
-                    1,
-                    1,
-                    [255; 128].as_ptr(),
-                    [0; 128].as_ptr(),
-                );
-                if !blank.is_null() && SetPropW(h, BLANK, blank) == 0 {
-                    DestroyIcon(blank);
-                }
-                apply_icon(h, keys::tray_icon(None).unwrap_or(false));
+                let saved = keys::tray_icon(None).unwrap_or_default();
+                // A busy hotkey at startup must not strand the user.
+                let effective = if saved == TrayMode::Hidden && !can_reopen {
+                    TrayMode::Normal
+                } else {
+                    saved
+                };
+                apply_icon(h, effective);
             }
         }
         Self(h, icon)
@@ -114,18 +131,16 @@ impl Tray {
 pub(super) fn restore(h: HWND) {
     // SAFETY: only live tray owners have the icon property; Shell copies n.
     unsafe {
-        let icon = GetPropW(
-            h,
-            if GetPropW(h, TRANSPARENT).is_null() {
-                PROPERTY
-            } else {
-                BLANK
-            },
-        );
-        if icon.is_null() || FindWindowW(w!("Shell_TrayWnd"), null()).is_null() {
+        let icon = GetPropW(h, PROPERTY);
+        let mode = mode(h);
+        if icon.is_null()
+            || mode == TrayMode::Hidden
+            || FindWindowW(w!("Shell_TrayWnd"), null()).is_null()
+        {
             return;
         }
-        let n = data(h, icon);
+        let transparent = mode == TrayMode::Transparent;
+        let n = data(h, if transparent { null_mut() } else { icon });
         if Shell_NotifyIconW(NIM_MODIFY, &n) != 0 || Shell_NotifyIconW(NIM_ADD, &n) != 0 {
             Shell_NotifyIconW(NIM_SETVERSION, &n);
         }
@@ -141,10 +156,7 @@ impl Drop for Tray {
                 SendMessageW(self.0, WM_SETICON, ICON_SMALL as usize, 0);
             }
             RemovePropW(self.0, TRANSPARENT);
-            let blank = RemovePropW(self.0, BLANK);
-            if !blank.is_null() {
-                DestroyIcon(blank);
-            }
+            RemovePropW(self.0, HIDDEN);
             if !self.1.is_null() {
                 DestroyIcon(self.1);
             }
@@ -187,7 +199,7 @@ pub(super) enum Action {
     Open,
     Fold,
     ShowSource,
-    Settings,
+    Settings { hide: bool },
     Exit,
 }
 
@@ -230,14 +242,9 @@ pub(super) fn action(m: &MSG, session: Option<Session>) -> Option<Action> {
         };
         item(3, &t!("settings_menu"));
         let transparent = !GetPropW(h, TRANSPARENT).is_null();
-        let flags = if transparent {
-            MF_CHECKED
-        } else if GetPropW(h, BLANK).is_null() {
-            MF_GRAYED
-        } else {
-            MF_STRING
-        };
+        let flags = if transparent { MF_CHECKED } else { MF_STRING };
         AppendMenuW(menu, flags, 5, wide(&t!("transparent_tray")).as_ptr());
+        item(6, &t!("hide_tray_menu"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         item(4, &exit);
         let mut p = POINT {
@@ -262,7 +269,7 @@ pub(super) fn action(m: &MSG, session: Option<Session>) -> Option<Action> {
         match id {
             1 => Some(primary),
             2 => Some(ShowSource),
-            3 => Some(Settings),
+            3 | 6 => Some(Settings { hide: id == 6 }),
             4 => Some(Exit),
             5 => {
                 match keys::tray_icon(Some(!transparent)) {

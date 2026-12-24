@@ -18,6 +18,7 @@ use windows_sys::{
     core::w,
 };
 mod effects;
+pub mod freeze;
 mod journal;
 mod opacity;
 mod region;
@@ -68,7 +69,9 @@ impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: unique non-pseudo handle.
         unsafe {
-            CloseHandle(self.0);
+            if !self.0.is_null() {
+                CloseHandle(self.0);
+            }
         }
     }
 }

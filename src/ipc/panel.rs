@@ -11,6 +11,7 @@ use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::Threading::*;
 
 pub const MARK: *const u16 = w!("GhostA2_Add_v1");
+pub const REOPEN: u32 = WM_APP + 38;
 const ADD: usize = 0x41324131;
 const ERRORS: &[&str] = &[
     "command",
@@ -94,7 +95,7 @@ pub fn accept(l: isize, add: impl FnOnce(Add) -> Res<i64>) -> isize {
         }
     }
 }
-fn find() -> Option<HWND> {
+fn find(include_toolbar: bool) -> Option<(HWND, u32)> {
     // SAFETY: enumerate only matching top-level forms on the current
     // desktop. Other installations must not receive requests for this one.
     unsafe {
@@ -104,18 +105,42 @@ fn find() -> Option<HWND> {
             if h.is_null() {
                 return None;
             }
-            if !GetPropW(h, MARK).is_null() {
+            if !GetPropW(h, MARK).is_null()
+                || (include_toolbar && !GetPropW(h, TOOLBAR_PROPERTY).is_null())
+            {
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, &mut pid);
                 if source::same_exe(pid) {
-                    return Some(h);
+                    return Some((h, pid));
                 }
             }
         }
     }
 }
+// A second interactive launch may reveal our UI, never a managed window.
+pub fn reopen() -> bool {
+    let Some((h, pid)) = find(true) else {
+        return false;
+    };
+    let mut result = 0;
+    // SAFETY: the endpoint belongs to this installation on our desktop.
+    // The request carries no pointers and times out if the owner is hung.
+    unsafe {
+        AllowSetForegroundWindow(pid);
+        SendMessageTimeoutW(
+            h,
+            REOPEN,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            1200,
+            &mut result,
+        ) != 0
+            && result == 1
+    }
+}
 fn open() -> Res<HWND> {
-    if let Some(h) = find() {
+    if let Some((h, _)) = find(false) {
         return Ok(h);
     }
     check(!source::pending(), "pending")?;
@@ -156,7 +181,7 @@ fn open() -> Res<HWND> {
 fn wait_ready(child: HANDLE) -> Res<HWND> {
     let start = Instant::now();
     loop {
-        if let Some(h) = find() {
+        if let Some((h, _)) = find(false) {
             return Ok(h);
         }
         // SAFETY: creator holds the process handle until this function returns.

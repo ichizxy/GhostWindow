@@ -28,6 +28,8 @@ impl Order {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum State {
     Error,
+    Frozen,
+    Armed,
     Active,
     Managed,
     Available,
@@ -36,6 +38,10 @@ impl State {
     pub fn of(w: &group::Window) -> Self {
         if w.fault.is_some() {
             Self::Error
+        } else if w.freeze_state() == Some((true, false)) {
+            Self::Frozen
+        } else if w.auto() && w.c.freeze.is_some() {
+            Self::Armed
         } else if w.auto() {
             Self::Active
         } else {
@@ -44,6 +50,8 @@ impl State {
     }
     pub fn label(self) -> String {
         match self {
+            Self::Frozen => t!("frozen"),
+            Self::Armed => t!("freeze_armed"),
             Self::Active => t!("state_active"),
             Self::Managed => t!("state_idle"),
             Self::Error => t!("state_error"),
@@ -57,10 +65,13 @@ pub(super) struct Item<'a> {
     pub title: &'a str,
     pub sub: String,
     pub state: State,
+    pub running: bool,
 }
 impl Item<'_> {
     pub fn line(&self) -> String {
         let code = match self.state {
+            State::Frozen => "frozen",
+            State::Armed => "armed",
             State::Error => "error",
             State::Active => "run",
             State::Managed => "idle",
@@ -76,6 +87,8 @@ pub(super) fn items<'a>(g: &'a Group, rows: &'a [picker::Row]) -> Vec<Item<'a>> 
         let a = &c.a;
         let mode = if w.fault.is_some() {
             t!("restore_failed")
+        } else if c.freeze.is_some() && !a.hover {
+            t!("freeze")
         } else if c.holding() {
             t!("hold_state", key = &c.settings.hold)
         } else if c.a.hover {
@@ -94,6 +107,7 @@ pub(super) fn items<'a>(g: &'a Group, rows: &'a [picker::Row]) -> Vec<Item<'a>> 
             title: &w.title,
             sub: format!("{mode}  ·  {}  ·  {}", a.app, a.pid),
             state: State::of(w),
+            running: w.auto() && w.fault.is_none(),
         }
     });
     let available = rows
@@ -104,6 +118,7 @@ pub(super) fn items<'a>(g: &'a Group, rows: &'a [picker::Row]) -> Vec<Item<'a>> 
             title: &row.title,
             sub: row.label.clone(),
             state: State::Available,
+            running: false,
         });
     managed.chain(available).collect()
 }

@@ -7,6 +7,9 @@ use windows_sys::Win32::{
     Graphics::Dwm::*,
     UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED},
 };
+// COLORREF is BGR. Reserve blood red (#AC0720) for process controls.
+const BLOOD: u32 = 0x2007ac;
+const BLUSH: u32 = 0xf1efff;
 const INK: u32 = 0x382717;
 const LINE: u32 = 0xeee9e2;
 const GREEN: u32 = 0x567809;
@@ -83,6 +86,8 @@ fn chip(dc: HDC, r: RECT, scale_by: i32, state: catalog::State) {
     use catalog::State;
     let px = |n| scale(n, scale_by);
     let (bg, fg, dot) = match state {
+        State::Frozen => (BLOOD, WHITE, WHITE),
+        State::Armed => (BLUSH, BLOOD, BLOOD),
         State::Active => (SEAFOAM, GREEN, 0x67a00c),
         State::Error => (0xeeeeff, 0x3246bf, 0x3246bf),
         State::Managed => (0xfcefe5, 0x93572f, 0xbb7b4c),
@@ -114,7 +119,7 @@ pub(super) fn hover(owner: HWND, m: &MSG) {
     // SAFETY: inspect only messages for our own panel buttons.
     unsafe {
         if GetParent(h) == owner
-            && matches!(GetDlgCtrlID(h), 10 | 12..=18 | 20 | 22..=26 | 28..=38 | 50 | 51)
+            && matches!(GetDlgCtrlID(h), 10 | 12..=18 | 20 | 22..=26 | 28..=40 | 50 | 51)
         {
             controls::track(h, m.message == WM_MOUSEMOVE);
         }
@@ -148,8 +153,14 @@ pub(in crate::ui) fn row(d: &DRAWITEMSTRUCT) {
         FillRect(dc, &r, GetStockObject(WHITE_BRUSH));
         InflateRect(&mut r, -px(2), -px(3));
         if selected {
-            round(dc, r, px(16), MINT);
-            round(dc, rect(r.left, r.top + px(14), px(4), px(30)), px(4), TEAL);
+            let risk = matches!(state, "frozen" | "armed");
+            round(dc, r, px(16), if risk { BLUSH } else { MINT });
+            round(
+                dc,
+                rect(r.left, r.top + px(14), px(4), px(30)),
+                px(4),
+                if risk { BLOOD } else { TEAL },
+            );
         }
         let hwnd = SendMessageW(h, LB_GETITEMDATA, idx, 0) as HWND;
         let mut icon = GetClassLongPtrW(hwnd, GCLP_HICONSM) as HICON;
@@ -204,6 +215,8 @@ pub(in crate::ui) fn row(d: &DRAWITEMSTRUCT) {
         );
         if !state.is_empty() {
             let badge = match state {
+                "frozen" => catalog::State::Frozen,
+                "armed" => catalog::State::Armed,
                 "run" => catalog::State::Active,
                 "error" => catalog::State::Error,
                 _ => catalog::State::Managed,
@@ -254,14 +267,47 @@ pub(in crate::ui) fn dialog(d: &DRAWITEMSTRUCT) {
         }
         FillRect(dc, &r, GetStockObject(WHITE_BRUSH));
         match d.CtlID {
+            227 => {
+                round(dc, r, 0, BLOOD);
+                text(
+                    dc,
+                    rect(px(22), 0, px(32), r.bottom),
+                    "\u{e7ba}",
+                    px(26),
+                    false,
+                    WHITE,
+                    true,
+                );
+                r.left = px(68);
+                text(dc, r, &caption, px(21), true, WHITE, false);
+            }
+            225 => text(dc, r, &caption, px(16), true, INK, false),
+            228 => text(dc, r, &caption, px(15), true, BLOOD, false),
             99 => text(dc, r, &caption, px(13), false, MUTED, false),
             200..=203 => text(dc, r, &caption, px(17), true, INK, false),
+            204 => {
+                round(dc, r, px(12), MINT);
+                text(dc, r, &caption, px(15), true, TEAL, true);
+            }
             210..=211 => round(dc, r, 0, LINE),
             id if id as i32 >= options::INPUT_FRAME => input_frame(dc, r, px(14)),
             id => {
                 let accent = !GetPropW(h, windows_sys::w!("Accent")).is_null();
                 let (bg, fg) = if d.itemState & ODS_DISABLED != 0 {
                     (SOFT, 0xafa89e)
+                } else if matches!(id, 223 | 230 | 231) {
+                    (
+                        if d.itemState & ODS_SELECTED != 0 {
+                            0x140579
+                        } else {
+                            BLOOD
+                        },
+                        WHITE,
+                    )
+                } else if matches!(id, 220 | 221 | 232)
+                    && !GetPropW(h, windows_sys::w!("Picked")).is_null()
+                {
+                    (BLUSH, BLOOD)
                 } else if d.itemState & ODS_SELECTED != 0 {
                     (MINT, TEAL)
                 } else if accent {
@@ -303,6 +349,14 @@ pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
         }
         FillRect(dc, &r, GetStockObject(WHITE_BRUSH));
         match id {
+            70 if !GetPropW(h, windows_sys::w!("Picked")).is_null() => {
+                round(dc, r, px(12), BLOOD);
+                text(dc, r, &s, px(17), true, WHITE, true);
+            }
+            89 => {
+                round(dc, r, px(12), BLOOD);
+                text(dc, r, &s, px(15), true, WHITE, true);
+            }
             70 => {
                 let icon = SendMessageW(GetParent(h), WM_GETICON, ICON_SMALL as usize, 0) as HICON;
                 DrawIconEx(dc, 0, px(6), icon, px(30), px(30), 0, null_mut(), DI_NORMAL);
@@ -310,9 +364,54 @@ pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
                 text(dc, r, "Ghost A2", px(21), true, INK, false);
             }
             71 => text(dc, r, &s, px(22), true, INK, false),
+            72 if s == t!("frozen") || s == t!("freeze_manual") => {
+                round(dc, r, px(20), 0x190e37);
+                let mid = r.bottom / 2;
+                let x = r.right / 2;
+                round(
+                    dc,
+                    rect(x - px(30), mid - px(56), px(60), px(60)),
+                    px(60),
+                    BLOOD,
+                );
+                for dx in [-11, 4] {
+                    round(
+                        dc,
+                        rect(x + px(dx), mid - px(39), px(7), px(26)),
+                        px(3),
+                        WHITE,
+                    );
+                }
+                text(
+                    dc,
+                    rect(0, mid + px(14), r.right, px(38)),
+                    &t!("freeze_paused"),
+                    px(24),
+                    true,
+                    WHITE,
+                    true,
+                );
+                text(
+                    dc,
+                    rect(0, mid + px(56), r.right, px(24)),
+                    &if s == t!("freeze_manual") {
+                        t!("freeze_manual")
+                    } else {
+                        t!("freeze_wake")
+                    },
+                    px(14),
+                    false,
+                    0xc8c0ff,
+                    true,
+                );
+            }
             72 => preview::draw(dc, r, h, &s),
             85 => {
-                let state = if !GetPropW(h, windows_sys::w!("Picked")).is_null() {
+                let state = if s == t!("frozen") {
+                    catalog::State::Frozen
+                } else if s == t!("freeze_armed") {
+                    catalog::State::Armed
+                } else if !GetPropW(h, windows_sys::w!("Picked")).is_null() {
                     catalog::State::Active
                 } else if s == t!("state_error") {
                     catalog::State::Error
@@ -438,6 +537,12 @@ pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
                 let quiet = matches!(id, 12..=14 | 17 | 29 | 30 | 34);
                 let (bg, fg) = if d.itemState & ODS_DISABLED != 0 {
                     (SOFT, 0xaba090)
+                } else if matches!(id, 39 | 40) || (id == 15 && active) {
+                    if hot || pressed || id == 15 {
+                        (BLOOD, WHITE)
+                    } else {
+                        (BLUSH, BLOOD)
+                    }
                 } else if accent {
                     (
                         if pressed {
@@ -489,6 +594,7 @@ pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
                     30 => "\u{e90f}",
                     31 => "\u{e71d}",
                     34 => "\u{e8cb}",
+                    39 => "\u{e7ba}",
                     37 => "\u{e9a6}",
                     38 => "\u{e8a3}",
                     _ => "",
@@ -507,7 +613,7 @@ pub(in crate::ui) fn draw(d: &DRAWITEMSTRUCT) {
                         29 => 12,
                         13 => 4,
                         37 | 38 => 8,
-                        28 => 64,
+                        28 | 39 => 15,
                         30 => 11,
                         34 => 6,
                         17 => 26,

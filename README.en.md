@@ -10,7 +10,7 @@ Use the whole window or draw a rectangle around the part you need. **Only that r
 
 *Illustration: [crop your music player](#crop-a-window) to its controls, click **Pin** and enable **On hover**. Skip a track and move away. The controls disappear while the music keeps playing.*
 
-GhostA2 keeps the original scale and leaves the app running. Set a separate trigger, hotkey and hide delay for each window, even for multiple windows from the same app.
+Ordinary management preserves the original scale and leaves the app running. Pausing a process requires separate confirmation in [Freeze mode](#freeze-mode). Set a separate trigger, hotkey and hide delay for each window, even for multiple windows from the same app.
 
 [Quick start](#quick-start) · [Crop a window](#crop-a-window) · [Recovery](#recovery) · [Command line](#command-line) · [Build and test](#build-and-test)
 
@@ -84,7 +84,8 @@ In **Defaults**, click to record or right-click to paste. Other shortcuts requir
 ### Task switching and the tray
 
 - **Managed window:** Open **Options**, check **Hide in Alt+Tab and Task View** and click **Apply**. Save the app rule to reuse it. This disables the **Taskbar** control. Changing styles may briefly flash the window or make its title bar smaller.
-- **GhostA2 tray icon:** Right-click the icon and toggle **Transparent tray icon**, or use **Defaults → System tray**. Its space, click targets and tooltip remain. If you lose track of it, press **Ctrl+Alt+F10** while managing windows, open **Defaults** and uncheck the option.
+- **Tray icon:** Under **Defaults → Global settings**, choose **Visible**, **Transparent** (keeps the slot, clicks and tooltip) or **Hidden** (removes the slot). You can also right-click the icon and choose **Hide tray icon…**. Review the shortcut before choosing **Save and hide**.
+- **Bring back the panel:** Double-click the same `GhostA2.exe` again to show the running panel or toolbar without changing your tray preference. With the icon hidden, the panel shortcut (default **Ctrl+Alt+F10**) works even when no windows are managed. If the shortcut is unavailable at startup, the icon stays visible for that run.
 
 ## Crop a window
 
@@ -102,14 +103,36 @@ In **Defaults**, click to record or right-click to paste. Other shortcuts requir
 
 The panel uses one DWM thumbnail for the selected window. It drops the preview when you switch targets or hide the panel. Hidden windows show only their status and, when available, a crop outline. GhostA2 never saves preview images or brings hidden or minimized windows into view for a preview.
 
+## Freeze mode
+
+**Off by default.** Check **Defaults → Global settings → Allow freeze mode** and save. GhostA2 remembers the switch across restarts, but each freeze session requires separate consent. Release all freeze sessions before turning the switch off.
+
+**Save your work first.** Select an unmanaged window and choose **Freeze mode**. On supported Windows 11 x64 systems, **Win11 native** appears first and is preselected for an existing window. Windows 10 and machines without the required interfaces show **Controlled launch** and **Direct attach** only. Switching methods clears consent. All methods require matching privileges, a restored window and no other visible top-level windows in the process.
+
+**Win11 native** keeps the current process. Leaving for 500 ms hides and pauses it. Hover to wake. A detected child process, a suspended thread or an inconclusive check blocks the operation. The app never switches methods automatically. Windows can undo this pause when the worker's only state handle closes. If the window remains hidden, reopen Ghost A2 from the same location with the same privileges.
+
+Controlled launch starts a local EXE in a dedicated Job. Only Chrome includes child processes. Confirm the window separately. Canceling leaves the app running. Direct attach suspends the existing process, including background work, but its children may continue.
+
+For a running app, choose **Close & restart**, verify the title and PID, then select **Confirm restart**. To skip just this second prompt, uncheck **Defaults → Global settings → Confirm before restarting apps** and save. Freezing still requires separate approval.
+
+Ghost A2 requests a normal close and automatically relaunches the EXE after the process exits. Resolve any save prompts or quit from the system tray. After 30 seconds, select **Check again** to continue. Ghost A2 never forces an exit. Canceling cannot retract a close request. Ordinary apps reopen without their original arguments. **Open another copy** leaves the current window alone.
+
+Chrome needs no additional extension. Keep one window with all your tabs. The controlled Job pauses the whole instance, including renderers, media, extensions and new child processes. Server clocks continue and connections may time out. Restarting Chrome reuses its data directory, extensions and persistent sign-ins and requests restoration of regular tabs. Incognito tabs are lost; some sites may require sign-in again. Opening another copy uses a fresh profile that may remain in `%TEMP%\GhostA2-Chrome-*`.
+
+Enabling a controlled freeze hides the window and requests a pause immediately. If the same controlled process is still running, releasing it or reopening the panel requires fresh consent but no relaunch. An instance started by an older version may need one controlled restart. If startup takes longer than 15 seconds, select **Find window again** to check the same process.
+
+Check the path and PID and accept the risk for this session. **Armed** means the hover rule is running. **Frozen** confirms the pause. Leave for 500 ms to freeze; hover to wake. **Hide & freeze now** stops hover. Click **Stop & show** to wake, or **Release** to end authorization. App rules cannot opt into freezing.
+
+If all controllers exit, a Job may stay paused until you reopen Ghost A2. If the direct executor crashes, safe recovery may be impossible. Restarting the target can lose unsaved work. Check `--freeze-status`. On `freeze_unknown`, keep the records and do not force a resume. Retry recovery after the original process exits.
+
 ## Recovery
 
 Run one controller per Windows sign-in session. Start without elevation. To manage an elevated app, release all windows first, then choose **Run as admin**. Frame removal is available only for eligible rectangular windows with system frames. Recovery restores the default system drawing policy. The exact original policy, focus and stacking order may differ.
 
-**Keep the executable and all files in `runtime\A2\` in place until recovery finishes.** Do not overwrite the app, edit or delete `lease.json`, `lease.<token>.json` or their companion files.
+**Keep the executable and all files in `runtime\A2\` in place until recovery finishes.** Do not overwrite the app, edit or delete `lease.json`, `lease.<token>.json`, `freeze.<token>.json` or their companion files.
 
 1. If the panel is open, select the affected window and click **Retry restore**. If the controller crashes, a separate monitor for each window attempts recovery.
-2. If both processes stop, wait for the target to respond. Run the following commands from the **same folder with the same privileges**. Use `--recover` rather than reopening the panel to avoid triggering automatic app rules.
+2. If the controllers stop, a frozen target does not need to respond first. Run the following commands from the **same folder with the same privileges**. Use `--recover` rather than reopening the panel to avoid triggering automatic app rules.
 3. Check that `pending` is `false` and inspect the actual windows. If recovery still fails, save your work in the target app, close it normally and retry.
 
 ~~~powershell

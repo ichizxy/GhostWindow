@@ -31,7 +31,12 @@ pub enum Launch {
 
 pub fn interactive(initial: &[(u32, isize)]) -> Res {
     source::recover(0)?;
-    let result = ui::manage(initial);
+    let result = ui::manage(initial, None);
+    source::recover(0)?;
+    result
+}
+pub fn review(method: source::freeze::Method, target: &str) -> Res {
+    let result = ui::manage(&[], Some((method, target)));
     source::recover(0)?;
     result
 }

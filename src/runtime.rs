@@ -85,9 +85,12 @@ impl Drop for Lock {
     }
 }
 pub fn lock(ms: u32) -> Res<Lock> {
+    named_lock("Local\\GhostA2_151005", ms)
+}
+pub fn named_lock(key: &str, ms: u32) -> Res<Lock> {
     // SAFETY: the terminated name outlives CreateMutex; only wait on a valid handle.
     unsafe {
-        let h = CreateMutexW(null_mut(), 0, wide("Local\\GhostA2_151005").as_ptr());
+        let h = CreateMutexW(null_mut(), 0, wide(key).as_ptr());
         check(!h.is_null(), "permission")?;
         if matches!(WaitForSingleObject(h, ms), WAIT_OBJECT_0 | WAIT_ABANDONED) {
             Ok(Lock(h))

@@ -40,6 +40,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn message(err: &str) -> String {
     match err {
+        "freeze_unknown" => t!("freeze_unknown").into_owned(),
         "busy" => match Lease::load().and_then(|a| ipc::active(&a)) {
             Ok(map) => {
                 let toolbar = if map["toolbar"].is_empty() {

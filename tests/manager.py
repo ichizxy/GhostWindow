@@ -35,10 +35,8 @@ def capture(h, name):
         g.DeleteDC(mem)
         u.ReleaseDC(h, dc)
 
-def icon_visible(h, name):
-    # Draw the app-owned icon into memory on light and dark backgrounds.
-    # A transparent AND/XOR icon must preserve every RGB pixel of both.
-    icon = u.GetPropW(h,name)
+def icon_visible(h, icon):
+    # Draw the title or executable icon on light and dark backgrounds.
     assert icon
     g = c.windll.gdi32
     dc = u.GetDC(h)
@@ -71,6 +69,27 @@ def label(h):
 def post(h, action, code=0):
     assert u.PostMessageW(h, 0x111, action+(code << 16), 0)
 
+def select_tray(dialog, mode):
+    combo=u.GetDlgItem(dialog,98)
+    assert u.SendMessageW(combo,0x14e,mode,0)==mode
+    post(dialog,98,1)  # CBN_SELCHANGE
+    wait(lambda:bool(u.IsWindowVisible(u.GetDlgItem(dialog,204)))==(mode==2))
+
+def allow_freeze(panel):
+    # This only opts into the feature in a fresh, disposable test install.
+    assert not u.IsWindowVisible(u.GetDlgItem(panel,39))
+    post(panel,10)
+    h=wait(lambda:u.FindWindowW("GhostA2RustForm","Ghost A2 · 设置"))
+    wait(lambda:u.IsWindowVisible(h))
+    toggle=u.GetDlgItem(h,101)
+    assert toggle and not u.SendMessageW(toggle,0xf0,0,0)
+    assert not u.IsWindowVisible(u.GetDlgItem(h,100))
+    u.SendMessageW(toggle,0xf5,0,0)
+    wait(lambda:u.IsWindowVisible(u.GetDlgItem(h,100)))
+    assert u.SendMessageW(u.GetDlgItem(h,100),0xf0,0,0)
+    post(h,31)
+    wait(lambda:not u.IsWindow(h) and u.IsWindowVisible(u.GetDlgItem(panel,39)))
+
 def agent_flow(result):
     windows=cli("--windows",str(os.getpid()))
     by_handle={s["hwnd"]:s for s in windows}
@@ -87,6 +106,9 @@ def agent_flow(result):
         rejected("invalid_language", "--language", "invalid/tag")
         assert cli("--language")["language"] == tag
     assert cli("--language", initial["language"])["language"] == initial["language"]
+    rejected("identity","--freeze","direct",a["id"]+"0")
+    rejected("freeze_siblings","--freeze","direct",a["id"])
+    assert not cli("--freeze-status")
     rejected("identity","--add",a["id"]+"0")
     rejected("crop_range","--add",z["id"],"--crop","0","0","15","30")
     assert not cli("--sessions")
@@ -99,6 +121,7 @@ def agent_flow(result):
     assert not panel()
     try:
         first=cli("--add",a["id"])
+        assert "freeze" not in first and not cli("--freeze-status")
         t=str(first["token"])
         assert first["whole"] and not first["hover"] and first["rule"]
         assert "title" not in cli("--sessions")[0]
@@ -175,6 +198,36 @@ def preferences_flow(result):
                 wait(lambda:label(child(53))=="180")
                 assert not cli("--sessions")
                 capture(bar,"hover-options")
+                post(bar,39)  # A queued command cannot bypass the disabled switch.
+                wait(lambda:"全局设置" in label(child(76)))
+                assert not u.FindWindowW("GhostA2RustForm","冻结模式")
+                allow_freeze(bar)
+                assert cli("--freeze","job",app)["freezeEnabled"]
+                h=form(39,"冻结模式")
+                advertised=any("--freeze state ID" in row["usage"] for row in cli("--help","--json")["commands"])
+                assert bool(u.GetDlgItem(h,232))==advertised
+                if advertised:
+                    assert label(u.GetDlgItem(h,232))=="Win11 原生"
+                    wait(lambda:label(u.GetDlgItem(h,70)))
+                    assert "同进程有其他窗口" in label(u.GetDlgItem(h,70))
+                    assert not u.IsWindowEnabled(u.GetDlgItem(h,223))
+                    assert u.GetPropW(u.GetDlgItem(h,232),"Picked")
+                    capture(h,"freeze-native-blocked")
+                    post(h,220)
+                    wait(lambda:not label(u.GetDlgItem(h,70)))
+                capture(h,"freeze-launch")
+                post(h,221)
+                wait(lambda:label(u.GetDlgItem(h,70)))
+                assert not u.IsWindowEnabled(u.GetDlgItem(h,223))
+                capture(h,"freeze-blocked")
+                press(h,2)
+                assert not cli("--freeze-status") and not cli("--sessions")
+                result["freeze_consent"]="ok"
+                h=form(10,"Ghost A2 · 设置")
+                post(h,32)
+                wait(lambda:not u.IsWindowVisible(u.GetDlgItem(h,100)))
+                press(h,2)
+                assert u.IsWindowVisible(child(39))
                 h=form(10,"Ghost A2 · 设置")
                 for radio in (51,50):
                     u.SendMessageW(u.GetDlgItem(h,radio),0xf5,0,0)
@@ -182,9 +235,8 @@ def preferences_flow(result):
                     assert u.SendMessageW(u.GetDlgItem(h,radio),0xf0,0,0)
                     assert not u.SendMessageW(u.GetDlgItem(h,101-radio),0xf0,0,0)
                 assert u.SendMessageW(u.GetDlgItem(h,58),12,0,"120")
-                assert not u.SendMessageW(u.GetDlgItem(h,98),0xf0,0,0)
-                u.SendMessageW(u.GetDlgItem(h,98),0xf5,0,0)  # BM_CLICK
-                assert u.SendMessageW(u.GetDlgItem(h,98),0xf0,0,0)
+                assert u.SendMessageW(u.GetDlgItem(h,98),0x147,0,0)==0
+                select_tray(h,1)
                 combo=u.GetDlgItem(h,95)
                 initial=u.SendMessageW(combo,0x147,0,0)
                 assert initial in (0,1)
@@ -200,8 +252,15 @@ def preferences_flow(result):
                 press(h,31)
                 assert cli("--tray-icon")["transparentTray"]
                 wait(lambda:u.GetPropW(bar,"GhostA2_TransparentTray"))
-                assert not icon_visible(bar,"GhostA2_TransparentIcon")
-                assert icon_visible(bar,"GhostA2_TrayIcon")
+                title=u.GetPropW(bar,"GhostA2_TrayIcon")
+                assert title and u.SendMessageW(bar,0x7f,0,0)==c.c_int(title).value  # WM_GETICON
+                assert icon_visible(bar,ptr(title))
+                icons=(ptr*2)()
+                assert c.windll.shell32.ExtractIconExW(str(b.exe),0,c.byref(icons,0),c.byref(icons,c.sizeof(ptr)),1)==2
+                try:
+                    assert all(icon_visible(bar,ptr(icon)) for icon in icons)
+                finally:
+                    for icon in icons: u.DestroyIcon(ptr(icon))
                 assert cli("--settings")["revealMs"]==120
                 assert label(child(53))=="180"
                 h=form(30,"窗口高级设置")
@@ -228,6 +287,15 @@ def preferences_flow(result):
                 threading.Thread(target=b.fixture,daemon=True).start()
                 wait(lambda:len(b.handles)>count)
             assert u.GetPropW(bar,"GhostA2_TransparentTray")
+            assert cli("--freeze","job",app)["freezeEnabled"]
+            if auto:
+                h=form(10,"Ghost A2 · 设置")
+                assert u.SendMessageW(u.GetDlgItem(h,101),0xf0,0,0)
+                u.SendMessageW(u.GetDlgItem(h,101),0xf5,0,0)
+                press(h,31)
+                assert not cli("--freeze","job",app)["freezeEnabled"]
+                assert not u.IsWindowVisible(child(39))
+                result["freeze_gate"]="ok"
             watched=b.handles[0] if auto else b.handles[-1]
             def ready():
                 rows=cli("--sessions")
@@ -249,6 +317,79 @@ def preferences_flow(result):
     assert cli("--profile",app,"remove")==[]
     assert cli("--settings","default")["revealMs"]==0
     result["profiles"]="ok"
+
+def hidden_tray_flow(result):
+    def reopen(bar):
+        assert not u.IsWindowVisible(bar)
+        sp.run([b.exe],check=True,capture_output=True,timeout=5)
+        wait(lambda:u.IsWindowVisible(bar))
+        assert u.GetPropW(bar,"GhostA2_HiddenTray")
+
+    def settings(action=10):
+        post(bar,action)
+        d=wait(lambda:u.FindWindowW("GhostA2RustForm","Ghost A2 · 设置"))
+        wait(lambda:u.IsWindowVisible(d))
+        return d
+
+    def finish(d,button):
+        post(d,button)
+        wait(lambda:not u.IsWindow(d))
+
+    cli("--keys","toolbar=Ctrl+Alt+F8")
+    for phase in ("hide","restart","conflict"):
+        if phase=="conflict":
+            assert u.RegisterHotKey(None,0x44,3,119)
+        p=sp.Popen([b.exe],stdout=sp.PIPE)
+        bar=None
+        try:
+            bar=wait(lambda:u.FindWindowW("GhostA2RustForm","Ghost A2"))
+            wait(lambda:u.GetPropW(bar,"GhostA2_Add_v1"))
+            if phase=="conflict":
+                assert not u.GetPropW(bar,"GhostA2_HiddenTray")
+                assert cli("--tray-icon")["hiddenTray"]
+                assert "F8" in label(u.GetDlgItem(bar,76))
+                continue
+            if phase=="hide":
+                d=settings(205)  # Same review as Hide tray icon… in the menu
+                hint=u.GetDlgItem(d,204)
+                assert "Ctrl+Alt+F8" in label(hint) and "GhostA2.exe" in label(hint)
+                assert u.IsWindowVisible(hint) and not cli("--tray-icon")["hiddenTray"]
+                finish(d,2)
+                assert not u.GetPropW(bar,"GhostA2_HiddenTray")
+                d=settings()
+                select_tray(d,2)
+                capture(d,"hide-tray")
+                assert "隐藏" in label(u.GetDlgItem(d,31))
+                finish(d,31)
+            wait(lambda:u.GetPropW(bar,"GhostA2_HiddenTray"))
+            assert cli("--tray-icon")=={"transparentTray":False,"hiddenTray":True}
+            assert not u.RegisterHotKey(None,0x44,3,119)
+            assert u.PostMessageW(bar,0x312,0x377,0)
+            wait(lambda:not u.IsWindowVisible(bar))
+            reopen(bar)
+            if phase=="hide":
+                row=cli("--windows",str(os.getpid()))[0]
+                token=str(cli("--add",row["id"])["token"])
+                cli("--set",token,"toolbar","off")
+                reopen(bar)
+                assert cli("--status",token)["hwnd"]==row["hwnd"]
+                cli("--release",token)
+                assert not cli("--sessions")
+                assert not u.RegisterHotKey(None,0x44,3,119)
+            for visible in (False,True):
+                assert u.PostMessageW(bar,0x312,0x377,0)
+                wait(lambda:bool(u.IsWindowVisible(bar))==visible)
+        finally:
+            if bar: u.PostMessageW(bar,16,0,0)
+            p.wait(8)
+            if phase=="conflict":
+                assert u.UnregisterHotKey(None,0x44)
+    b.original=u.GetWindowRgnBox(b.handles[0],c.byref(w.RECT()))
+    with b.session() as (send,_,_):
+        send(6,0)
+        reopen(send.bar)
+    assert not cli("--tray-icon","normal")["hiddenTray"]
+    result["tray_reopen"]="ok"
 
 def run():
     for title in ["项目笔记  —  周三", "音乐播放器", "团队日历"]:
@@ -565,6 +706,7 @@ def run():
                     proc.wait()
             wait(lambda:not cli("--sessions"))
     preferences_flow(result)
+    hidden_tray_flow(result)
     Path("result.json").write_text(json.dumps(result))
 
 if __name__=="__main__":

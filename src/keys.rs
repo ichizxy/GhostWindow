@@ -187,13 +187,34 @@ pub fn delay(text: &str) -> Res<u32> {
         .filter(|v| *v <= 60_000)
         .ok_or_else(|| error("invalid_delay", "", "", None))
 }
+fn confirm_restart_default() -> bool {
+    true
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrayMode {
+    #[default]
+    Normal,
+    Transparent,
+    Hidden,
+}
+impl TrayMode {
+    pub fn status(self) -> Value {
+        json!({"transparentTray":self == Self::Transparent, "hiddenTray":self == Self::Hidden})
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub bindings: Map,
     pub settings: Preferences,
     #[serde(default, rename = "transparentTray")]
-    pub transparent_tray: bool,
+    transparent_tray: bool,
+    #[serde(default, rename = "hiddenTray")]
+    hidden_tray: bool,
+    #[serde(default, rename = "freezeEnabled")]
+    pub freeze_enabled: bool,
+    #[serde(default = "confirm_restart_default", rename = "confirmRestart")]
+    pub confirm_restart: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -201,10 +222,26 @@ impl Default for Config {
             bindings: defaults(),
             settings: Preferences::default(),
             transparent_tray: false,
+            hidden_tray: false,
+            freeze_enabled: false,
+            confirm_restart: confirm_restart_default(),
         }
     }
 }
 impl Config {
+    pub fn tray(&self) -> TrayMode {
+        if self.hidden_tray {
+            TrayMode::Hidden
+        } else if self.transparent_tray {
+            TrayMode::Transparent
+        } else {
+            TrayMode::Normal
+        }
+    }
+    pub fn set_tray(&mut self, mode: TrayMode) {
+        self.transparent_tray = mode == TrayMode::Transparent;
+        self.hidden_tray = mode == TrayMode::Hidden;
+    }
     fn validate(&self) -> Res<Bindings> {
         let mut ids = validate(&self.bindings)?;
         let s = &self.settings;
@@ -222,6 +259,9 @@ impl Config {
             bindings: describe(ids),
             settings: self.settings.clone(),
             transparent_tray: self.transparent_tray,
+            hidden_tray: self.hidden_tray,
+            freeze_enabled: self.freeze_enabled,
+            confirm_restart: self.confirm_restart,
         }
     }
 }
@@ -419,13 +459,17 @@ pub fn load() -> Res<Config> {
 fn write(map: &Config) -> std::io::Result<()> {
     crate::runtime::write_preference("keys.json", &serde_json::to_vec(map)?)
 }
-pub fn tray_icon(transparent: Option<bool>) -> Res<bool> {
+pub fn tray_icon(transparent: Option<bool>) -> Res<TrayMode> {
     let mut cfg = load()?;
     if let Some(on) = transparent {
-        cfg.transparent_tray = on;
+        cfg.set_tray(if on {
+            TrayMode::Transparent
+        } else {
+            TrayMode::Normal
+        });
         write(&cfg).map_err(|_| error("hotkey_save", "", "", None))?;
     }
-    Ok(cfg.transparent_tray)
+    Ok(cfg.tray())
 }
 pub fn configure(args: &[String], settings: bool) -> Res<Config> {
     let mut cfg = if args == ["default"] {
@@ -509,6 +553,16 @@ impl Keys {
         }
         r
     }
+    // Without a tray entry the toolbar shortcut must survive the last
+    // release. Do not reserve any other global shortcuts in an idle panel.
+    pub fn idle_panel(&mut self, config: &Config) -> Res<Option<String>> {
+        self.rules.clear();
+        let mut ids = Bindings::new();
+        if config.tray() == TrayMode::Hidden {
+            ids.insert(parse("toolbar", &config.bindings["toolbar"])?, "toolbar");
+        }
+        self.stage(ids, true, true, |_| Ok(()))
+    }
     pub fn apply(
         &mut self,
         config: &Config,
@@ -516,7 +570,6 @@ impl Keys {
         keep: bool,
         save: bool,
     ) -> Res<Option<String>> {
-        let hwnd = self.hwnd;
         let mut ids = config.validate()?;
         for &id in &self.rules {
             if let Some(other) = ids.insert(id, HOLD)
@@ -525,6 +578,21 @@ impl Keys {
                 return Err(error("hotkey_duplicate", HOLD, &format(id), Some(other)));
             }
         }
+        self.stage(ids, startup, keep, |next| {
+            if save {
+                write(&config.normalized(next)).map_err(|_| error("hotkey_save", "", "", None))?;
+            }
+            Ok(())
+        })
+    }
+    fn stage(
+        &mut self,
+        ids: Bindings,
+        startup: bool,
+        keep: bool,
+        save: impl FnOnce(&Bindings) -> Res,
+    ) -> Res<Option<String>> {
+        let hwnd = self.hwnd;
         // SAFETY: all registrations are for the calling UI thread or its window.
         transact(
             &mut self.active,
@@ -537,13 +605,7 @@ impl Keys {
             |id| unsafe {
                 UnregisterHotKey(hwnd, id);
             },
-            |next| {
-                if save {
-                    write(&config.normalized(next))
-                        .map_err(|_| error("hotkey_save", "", "", None))?;
-                }
-                Ok(())
-            },
+            save,
         )
     }
 }
@@ -726,11 +788,29 @@ mod tests {
         assert_eq!(active, initial.validate().unwrap());
     }
     #[test]
+    fn freeze_is_opt_in_and_restart_confirmation_is_independent() {
+        let mut old = serde_json::to_value(Config::default()).unwrap();
+        assert_eq!(old["freezeEnabled"], false);
+        old.as_object_mut().unwrap().remove("freezeEnabled");
+        assert_eq!(old["confirmRestart"], true);
+        old.as_object_mut().unwrap().remove("confirmRestart");
+        let mut cfg = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(cfg.confirm_restart);
+        assert!(!cfg.freeze_enabled);
+        cfg.freeze_enabled = true;
+        cfg.confirm_restart = false;
+        let saved = decode(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(saved.freeze_enabled);
+        assert!(!saved.confirm_restart);
+    }
+    #[test]
     fn old_file_preserves_bindings_and_does_not_reserve_hold_key() {
         let mut old = defaults();
         old.insert("show".into(), "Ctrl+Alt+F9".into());
         let mut cfg = decode(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(cfg.bindings, old);
+        assert!(!cfg.freeze_enabled);
+        assert!(cfg.confirm_restart);
         assert_eq!(cfg.settings, Preferences::default());
         cfg.settings.mode = Mode::Hold;
         assert_eq!(issue(&cfg.validate().unwrap_err())["other"], "show");

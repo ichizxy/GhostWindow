@@ -41,6 +41,7 @@ impl Hold {
 struct Cycle {
     waiting: bool,
     entered: bool,
+    activation_point: Option<(i32, i32)>,
     away: Option<u64>,
     arrived: Option<u64>,
 }
@@ -51,6 +52,13 @@ enum Action {
     CheckHide,
 }
 impl Cycle {
+    fn at_activation_point(&mut self, pt: POINT) -> bool {
+        if self.activation_point == Some((pt.x, pt.y)) {
+            return true;
+        }
+        self.activation_point = None;
+        false
+    }
     // Only hidden windows need a dwell timer. A visible window must cancel
     // a pending hide immediately on re-entry, even with a long reveal delay.
     fn waiting_to_reveal(
@@ -117,6 +125,8 @@ pub struct Controller {
     pending_show: Option<Instant>,
     placement_since: Option<Instant>,
     guard: Guard,
+    pub freeze: Option<source::freeze::Client>,
+    waking: bool,
     cycle: Cycle,
     last: Rect,
     clock: Instant,
@@ -132,6 +142,8 @@ impl Controller {
             last: a.bounds,
             a,
             guard,
+            freeze: None,
+            waking: false,
             keys: Keys::new(null_mut()),
             can_fold: false,
             warning: None,
@@ -190,12 +202,22 @@ impl Controller {
         self.clock.elapsed().as_millis() as u64
     }
     pub fn safe(&mut self) -> Res {
+        if let Some(f) = &mut self.freeze {
+            f.resume()?;
+            self.waking = false;
+        }
         self.a.identity(true)?;
         self.finish_show()?;
         self.a.sync_visibility()?;
         Ok(())
     }
     fn reveal(&mut self) -> Res {
+        if let Some(f) = &mut self.freeze
+            && !f.request(false)?
+        {
+            self.waking = true;
+            return Ok(());
+        }
         if self.pending_show.is_some() {
             return Ok(());
         }
@@ -220,7 +242,8 @@ impl Controller {
         self.hold.is_some()
     }
     pub fn interval(&self, events: bool) -> u32 {
-        if self.pending_show.is_some()
+        if self.freeze.as_ref().is_some_and(|f| f.changing())
+            || self.pending_show.is_some()
             || self
                 .hold
                 .as_ref()
@@ -236,7 +259,22 @@ impl Controller {
         }
     }
     pub fn toggle_auto(&mut self) -> Res {
-        self.mode((!self.a.hover && !self.holding()).then_some(self.settings.mode))
+        let enable = !self.a.hover && !self.holding();
+        self.mode(enable.then_some(self.settings.mode))?;
+        if enable && self.controlled() {
+            // The user's explicit Job activation is not a mouse-leave event.
+            // Hide first, then request the pause through the existing owner.
+            self.grace(0);
+            self.cycle.activation_point = cursor().map(|p| (p.x, p.y));
+            self.a.show(false)?;
+            self.sync_freeze()?;
+        }
+        Ok(())
+    }
+    fn controlled(&self) -> bool {
+        self.freeze
+            .as_ref()
+            .is_some_and(|f| f.method == source::freeze::Method::Job)
     }
     pub fn update_settings(&mut self, next: Preferences) -> Res {
         if (self.a.hover || self.holding())
@@ -319,7 +357,9 @@ impl Controller {
     }
     pub fn idle_with(&mut self, events: bool, position: impl FnOnce() -> Option<POINT>) -> bool {
         let now = self.ms();
-        if self.pending_show.is_some()
+        if self.freeze.as_ref().is_some_and(|f| f.changing())
+            || self.waking
+            || self.pending_show.is_some()
             || self.placement_since.is_some()
             || self.cycle.arrived.is_some()
         {
@@ -347,6 +387,15 @@ impl Controller {
         overlay: bool,
         position: impl FnOnce() -> Option<POINT>,
     ) -> Res {
+        if let Some(f) = &mut self.freeze {
+            if !f.poll()? {
+                return self.heartbeat();
+            }
+            if self.waking {
+                self.waking = false;
+                self.reveal()?;
+            }
+        }
         if paused || overlay {
             self.cycle.arrived = None;
             self.next_idle_check = 0;
@@ -394,6 +443,9 @@ impl Controller {
                 }
                 self.pending_show = None;
             } else if self.a.sync_visibility()? {
+                if let Some(f) = &mut self.freeze {
+                    f.request(false)?;
+                }
                 self.grace(800)
             }
             self.a.sync_crop()?;
@@ -405,7 +457,20 @@ impl Controller {
                 self.hover(b, position())?
             }
         }
+        self.sync_freeze()?;
         self.heartbeat()
+    }
+    pub fn sync_freeze(&mut self) -> Res {
+        if let Some(f) = &mut self.freeze
+            && !f.paused
+            && !f.changing()
+            && self.a.hidden
+            && self.pending_show.is_none()
+            && !self.waking
+        {
+            f.request(true)?;
+        }
+        Ok(())
     }
     fn heartbeat(&mut self) -> Res {
         let now = self.ms();
@@ -433,11 +498,23 @@ impl Controller {
             self.cycle.arrived = None;
             return Ok(());
         };
-        let inside = self.a.inside(b, pt.x, pt.y)?
+        let mut inside = self.a.inside(b, pt.x, pt.y)?
             || (!self.a.hidden
                 && self.cycle.entered
                 && self.settings.margin_px > 0
                 && self.a.near(b, pt.x, pt.y, self.settings.margin_px)?);
+        if self.cycle.at_activation_point(pt) {
+            inside = false;
+        } else if inside && self.controlled() {
+            // A maximized target often covers the review and manager. Clicking
+            // their controls is not an entry into the hidden source.
+            let mut pid = 0;
+            // SAFETY: hit test only; the output lives for this synchronous call.
+            unsafe {
+                GetWindowThreadProcessId(WindowFromPoint(pt), &mut pid);
+            }
+            inside = pid != std::process::id();
+        }
         // SAFETY: hit testing only. GA_ROOT deliberately excludes owned popups.
         let hit = self.cycle.waiting
             && inside
@@ -512,6 +589,18 @@ mod tests {
         rule.latch = false;
         rule.reveal_ms = 0;
         assert!(!c.waiting_to_reveal(10000, true, true, &rule));
+    }
+    #[test]
+    fn activation_click_cannot_immediately_wake_a_maximized_job() {
+        let mut cycle = Cycle {
+            activation_point: Some((50, 60)),
+            ..Default::default()
+        };
+        let start = POINT { x: 50, y: 60 };
+        assert!(cycle.at_activation_point(start));
+        assert!(cycle.at_activation_point(start));
+        assert!(!cycle.at_activation_point(POINT { x: 51, y: 60 }));
+        assert!(!cycle.at_activation_point(start));
     }
     #[test]
     fn hover_accepts_zero_and_custom_delay() {

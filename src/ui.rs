@@ -36,6 +36,26 @@ unsafe extern "system" fn procedure(h: HWND, m: u32, w: usize, l: isize) -> isiz
     // while pumping and clears GWLP_USERDATA before the bridge goes away.
     unsafe {
         match m {
+            crate::ipc::panel::REOPEN
+                if !GetPropW(h, crate::ipc::panel::MARK).is_null()
+                    || !GetPropW(h, crate::ipc::TOOLBAR_PROPERTY).is_null() =>
+            {
+                ShowWindow(
+                    h,
+                    if IsIconic(h) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
+                let popup = GetLastActivePopup(h);
+                SetForegroundWindow(if IsWindowVisible(popup) != 0 {
+                    popup
+                } else {
+                    h
+                });
+                IsWindowVisible(h) as isize
+            }
             WM_DRAWITEM
                 if l != 0
                     && w == 11

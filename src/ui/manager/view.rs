@@ -25,7 +25,13 @@ pub(super) fn form() -> Res<(Form, View)> {
     const SS_OWNERDRAW: u32 = 0x0d;
     const SS_NOTIFY: u32 = 0x100;
     let label = |id, b| f.add(id, "", b, "STATIC", SS_OWNERDRAW);
-    label(70, [22, 12, 144, 42])?;
+    f.add(
+        70,
+        "",
+        [22, 12, 144, 42],
+        "STATIC",
+        SS_OWNERDRAW | SS_NOTIFY,
+    )?;
     f.button(14, "", [175, 16, 75, 34])?;
     f.button(12, "", [253, 16, 87, 34])?;
     f.add(
@@ -114,7 +120,10 @@ pub(super) fn form() -> Res<(Form, View)> {
     f.button(36, "", [550, 302 + extra, 180, 39])?;
     f.button(18, "", [388, 515 + extra, 118, 43])?;
     f.button(20, "", [521, 515 + extra, 155, 43])?;
-    f.button(28, "", [460, 515 + extra, 216, 43])?;
+    show(f.button(39, "", [388, 515 + extra, 136, 43])?, false);
+    f.button(28, "", [536, 515 + extra, 140, 43])?;
+    label(89, [388, 310 + extra, 504, 38])?;
+    f.button(40, "", [637, 375 + extra, 255, 39])?;
     f.accent(15, "", [688, 515 + extra, 204, 43])?;
     localize(&f);
     // SAFETY: these are owned controls; both messages take scalar sizes.
@@ -143,6 +152,7 @@ fn localize(f: &Form) {
         set(f.child(29), &lang.name);
     }
     for (id, text) in [
+        (39, t!("freeze")),
         (37, t!("preview_map")),
         (38, t!("preview_focus")),
         (14, t!("guide")),
@@ -216,6 +226,8 @@ struct PreviewKey {
     dpi: u32,
     visible: bool,
     hidden: bool,
+    frozen: bool,
+    manual: bool,
     minimized: bool,
     focused: bool,
     cropped: bool,
@@ -280,7 +292,25 @@ impl View {
         let search = caption(f.child(9));
         let mut items = catalog::items(g, &self.rows);
         catalog::filter(&mut items, &search, self.order);
-        let active_count = items.iter().filter(|i| i.state == State::Active).count();
+        let active_count = items.iter().filter(|i| i.running).count();
+        let count = g.items.iter().filter(|w| w.c.freeze.is_some()).count();
+        let frozen = g
+            .items
+            .iter()
+            .filter(|w| w.freeze_state() == Some((true, false)))
+            .count();
+        let badge = if frozen > 0 {
+            format!("{}  {frozen}", t!("frozen"))
+        } else if count > 0 {
+            t!("freeze").into_owned()
+        } else {
+            String::new()
+        };
+        if caption(f.child(70)) != badge {
+            set(f.child(70), &badge);
+            picked(f.child(70), count > 0);
+            tray::restore(f.h);
+        }
         set(f.child(32), &t!("list_all", n = items.len()));
         set(f.child(33), &t!("list_active", n = active_count));
         picked(f.child(32), !self.active_only);
@@ -296,7 +326,7 @@ impl View {
         );
         picked(f.child(35), !search.is_empty());
         if self.active_only {
-            items.retain(|i| i.state == State::Active);
+            items.retain(|i| i.running);
         }
         let list = f.child(11);
         // SAFETY: redraw is suspended only during synchronous list replacement.
@@ -430,6 +460,29 @@ impl View {
         let valid = self.selected != 0;
         let bad = current.is_some_and(|w| w.fault.is_some());
         let c = current.map(|w| &w.c);
+        let frost = c.and_then(|c| c.freeze.as_ref());
+        show(f.child(39), g.config.freeze_enabled && !attached);
+        show(f.child(89), frost.is_some());
+        if let Some(freeze) = frost {
+            let method = match freeze.method {
+                source::freeze::Method::Job => t!("freeze_job_short"),
+                source::freeze::Method::Direct => t!("freeze_direct_short"),
+                source::freeze::Method::State => t!("freeze_state"),
+            };
+            let phase = if bad {
+                t!("restore_failed")
+            } else if freeze.changing() {
+                t!("freeze_changing")
+            } else if freeze.paused {
+                t!("frozen")
+            } else {
+                t!("freeze_running")
+            };
+            set(
+                f.child(89),
+                &format!("{}   ·   {method}   /   {phase}", t!("freeze")),
+            );
+        }
         let placeholder = t!("choose");
         let title = current
             .map(|w| w.title.as_str())
@@ -481,9 +534,17 @@ impl View {
         }
         set(f.child(77), &detail);
         show(f.child(77), valid);
-        for id in [73, 74, 75, 81, 30, 50, 51, 52, 15] {
+        for id in [73, 74, 75, 81, 50, 52, 15] {
             show(f.child(id), valid);
         }
+        for id in [30, 51] {
+            show(f.child(id), valid && frost.is_none());
+        }
+        show(
+            f.child(40),
+            frost.is_some() && !bad && c.is_some_and(|c| !c.a.hidden),
+        );
+        set(f.child(40), &t!("freeze_now"));
         for id in [53, 82, 83, 84] {
             show(f.child(id), valid && self.rule.mode == Mode::Hover);
         }
@@ -491,12 +552,15 @@ impl View {
         show(f.child(88), valid);
         show(f.child(72), valid);
         for id in 22..=25 {
-            show(f.child(id), attached && !bad);
+            show(f.child(id), attached && !bad && frost.is_none());
         }
         show(f.child(26), c.is_some_and(|c| !c.a.whole) && !bad);
         show(f.child(28), !attached && valid);
         for id in [50, 51, 52, 53, 16, 30] {
-            enable(f.child(id), valid && !bad);
+            enable(
+                f.child(id),
+                valid && !bad && (frost.is_none() || !matches!(id, 51 | 30)),
+            );
         }
         enable(
             f.child(31),
@@ -526,12 +590,17 @@ impl View {
             },
         );
         enable(f.child(15), valid && !bad);
+        picked(f.child(15), frost.is_some());
         set(
             f.child(15),
             &if !attached {
                 t!("manage")
             } else if !ready {
                 t!("start_crop")
+            } else if frost.is_some() && (live || c.is_some_and(|c| c.a.hidden)) {
+                t!("freeze_stop")
+            } else if frost.is_some() {
+                t!("freeze_enable")
             } else if live {
                 t!("stop_show")
             } else {
@@ -539,7 +608,14 @@ impl View {
             },
         );
         if bad {
-            set(f.child(76), &t!("restore_retry"));
+            set(
+                f.child(76),
+                &if frost.is_some() {
+                    t!("freeze_pending")
+                } else {
+                    t!("restore_retry")
+                },
+            );
         }
         self.preview(f, g);
     }
@@ -565,7 +641,14 @@ impl View {
         let cropped = a.is_some_and(Lease::cropped);
         self.focus = self.focus.filter(|h| *h == self.selected && cropped);
         let focused = self.focus.is_some();
+        let frozen = g
+            .index(self.selected)
+            .and_then(|i| g.items[i].freeze_state())
+            == Some((true, false));
+        let manual = frozen && !a.is_some_and(|a| a.hover);
         let key = PreviewKey {
+            manual,
+            frozen,
             hwnd: self.selected,
             size: (bounds.w, bounds.h),
             dpi: unsafe { GetDpiForWindow(f.h) },
@@ -624,6 +707,10 @@ impl View {
             t!("refresh_window")
         } else if minimized {
             t!("minimized")
+        } else if manual {
+            t!("freeze_manual")
+        } else if frozen {
+            t!("frozen")
         } else if hidden {
             t!("window_hidden")
         } else if cropped && crop.is_none() {

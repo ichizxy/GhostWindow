@@ -7,16 +7,34 @@ use crate::{
 use serde_json::{Value, json};
 
 fn status(brief: bool) -> Res<Value> {
-    if !source::pending() {
-        return Ok(json!({"pending":false}));
+    match source::records()?.as_slice() {
+        [slot] => snapshot(&Lease::load_at(*slot)?, brief),
+        [] => {
+            let freeze = freeze_status()?;
+            if freeze == json!([]) {
+                Ok(json!({"pending":false}))
+            } else {
+                Ok(json!({"pending":true,"freeze":freeze}))
+            }
+        }
+        _ => Err("multiple_sessions".into()),
     }
-    snapshot(&Lease::load()?, brief)
+}
+fn freeze_status() -> Res<Value> {
+    source::freeze::records()?
+        .into_iter()
+        .map(source::freeze::status)
+        .collect::<Res<Vec<_>>>()
+        .map(Value::Array)
 }
 fn snapshot(a: &Lease, brief: bool) -> Res<Value> {
     let mut state = a.status()?;
     ipc::snapshot(a, &mut state, brief);
     if a.managed {
         state["rule"] = json!(ipc::rule(a).ok());
+        if source::freeze::recorded(a.token)? {
+            state["freeze"] = source::freeze::status(a.token)?;
+        }
     }
     if !brief {
         state["settings"] = json!(keys::load().ok().map(|cfg| cfg.settings));
@@ -76,7 +94,7 @@ pub fn dispatch(args: &[String]) -> Res<Option<Value>> {
         return Ok(Some(Value::Array(rows)));
     }
     if args == ["--tray-icon"] {
-        return Ok(Some(json!({"transparentTray":keys::tray_icon(None)?})));
+        return Ok(Some(keys::tray_icon(None)?.status()));
     }
     if args == ["--profiles"] {
         return Ok(Some(json!(crate::profiles::load()?)));
@@ -86,6 +104,51 @@ pub fn dispatch(args: &[String]) -> Res<Option<Value>> {
     }
     std::fs::create_dir_all(runtime::dir()).map_err(|_| "permission")?;
     match (cmd, n) {
+        ("--freeze-status", 1) => return freeze_status().map(Some),
+        ("--freeze", 3 | 4) => {
+            use source::freeze::{self, Method};
+            let target = &args[2];
+            let (method, scope) = match args[1].as_str() {
+                mode @ ("direct" | "state") => {
+                    let method = if mode == "state" {
+                        Method::State
+                    } else {
+                        Method::Direct
+                    };
+                    check(method.supported(), "freeze_unsupported")?;
+                    let mut a = ipc::panel::Add {
+                        id: target.clone(),
+                        crop: None,
+                    }
+                    .target()?;
+                    freeze::validate_existing(&mut a, method)?;
+                    (
+                        method,
+                        json!({"id":target,"pid":a.pid,"image":a.image,"title":crate::ui::window_caption(a.hwnd as _)}),
+                    )
+                }
+                "job" => {
+                    freeze::path_ok(target)?;
+                    let tree = freeze::is_chrome(target);
+                    (
+                        Method::Job,
+                        json!({"image":target,"maxMembers":(!tree).then_some(1),"includesChildren":tree,"isolatedProfile":tree}),
+                    )
+                }
+                _ => return Err("usage".into()),
+            };
+            if n == 3 {
+                return Ok(Some(
+                    json!({"method":method,"target":scope,"risk":method.risk(target),"warning":rust_i18n::t!("freeze_save"),"requiresReview":true,"freezeEnabled":keys::load()?.freeze_enabled}),
+                ));
+            }
+            check(args[3] == "--review", "usage")?;
+            let _lock = runtime::lock(200)?;
+            check(keys::load()?.freeze_enabled, "freeze_disabled")?;
+            check(!source::pending(), "pending")?;
+            session::review(method, target)?;
+            return Ok(None);
+        }
         ("--add", _) => {
             let crop = match args {
                 [_, _] => None,
@@ -156,6 +219,10 @@ pub fn dispatch(args: &[String]) -> Res<Option<Value>> {
             ipc::request(&a, id, value)?;
             return snapshot(&a, false).map(Some);
         }
+        ("--freeze-worker", 2) => {
+            source::freeze::execute(number(&args[1])?)?;
+            return Ok(None);
+        }
         ("--guard", 2) => {
             source::watch(number(&args[1])?)?;
             return Ok(None);
@@ -163,7 +230,10 @@ pub fn dispatch(args: &[String]) -> Res<Option<Value>> {
         _ => (),
     }
     let restarted = args == ["--restarted"];
-    let _lock = runtime::lock(if restarted { 5000 } else { 200 })?;
+    let _lock = match runtime::lock(if restarted { 5000 } else { 200 }) {
+        Err(e) if n == 0 && e == "busy" && ipc::panel::reopen() => return Ok(None),
+        result => result?,
+    };
     if args == ["--panel"] {
         check(!source::pending(), "pending")?;
         keys::load()?;
@@ -176,7 +246,9 @@ pub fn dispatch(args: &[String]) -> Res<Option<Value>> {
     }
     if cmd == "--manage" && n > 2 && n % 2 == 1 {
         let pairs = args[1..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|a| Ok((number(&a[0])?, number(&a[1])?)))
             .collect::<Res<Vec<_>>>()?;
         session::interactive(&pairs)?;
@@ -189,7 +261,7 @@ pub fn dispatch(args: &[String]) -> Res<Option<Value>> {
                 "normal" => false,
                 _ => return Err("usage".into()),
             };
-            Ok(Some(json!({"transparentTray":keys::tray_icon(Some(on))?})))
+            Ok(Some(keys::tray_icon(Some(on))?.status()))
         }
         ("--profile", 3..) => Ok(Some(json!(crate::profiles::configure(
             &args[1],

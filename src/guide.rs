@@ -17,7 +17,8 @@ fn cmd(usage: &'static str, description: std::borrow::Cow<'static, str>) -> Comm
         blocking: false,
     }
 }
-fn commands() -> [Command; 20] {
+fn commands() -> [Command; 23] {
+    let state = crate::source::freeze::Method::State.supported();
     [
         cmd("--help | -h [--json]", t!("help_usage")),
         cmd("--windows [PID]", t!("help_windows")),
@@ -48,6 +49,26 @@ fn commands() -> [Command; 20] {
             t!("help_profile"),
         ),
         cmd("--recover", t!("help_recover")),
+        cmd(
+            if state {
+                "--freeze state ID | --freeze job EXE | --freeze direct ID"
+            } else {
+                "--freeze direct ID | --freeze job EXE"
+            },
+            t!("help_freeze"),
+        ),
+        cmd("--freeze-status", t!("help_freeze_status")),
+        Command {
+            blocking: true,
+            ..cmd(
+                if state {
+                    "--freeze state ID --review | --freeze job EXE --review | --freeze direct ID --review"
+                } else {
+                    "--freeze direct ID --review | --freeze job EXE --review"
+                },
+                t!("help_freeze_review"),
+            )
+        },
         Command {
             blocking: true,
             ..cmd("--manage PID HWND [PID HWND ...]", t!("help_manage"))
@@ -90,7 +111,7 @@ fn text() -> String {
             0 => out.push_str(&t!("help_find")),
             4 => out.push_str(&t!("help_control")),
             10 => out.push_str(&t!("help_config")),
-            17 => out.push_str(&t!("help_blocking")),
+            19 => out.push_str(&t!("help_blocking")),
             _ => (),
         }
         let _ = writeln!(out, "  {}\n      {}", c.usage, c.description);

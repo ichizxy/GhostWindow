@@ -3,7 +3,7 @@ use crate::profiles::{self, Profile};
 
 // Hold the same group borrow as the defaults editor. Timers service leases,
 // and the emergency shortcut remains available even with a child dialog open.
-fn modal(
+pub(super) fn modal(
     owner: &Form,
     f: &Form,
     g: &mut Group,
@@ -13,9 +13,14 @@ fn modal(
     unsafe {
         EnableWindow(owner.h, 0);
         f.show();
+        // A nested restart prompt defaults to Cancel. The manager still
+        // owns the live leases, timer and emergency release shortcut.
+        if owner.h != g.h {
+            SetFocus(f.child(2));
+        }
         let result = (|| loop {
             let m = next()?;
-            if m.hwnd == owner.h {
+            if m.hwnd == g.h || m.hwnd == owner.h {
                 match m.message {
                     WM_TIMER => {
                         g.tick(None, Some(0));
@@ -24,10 +29,16 @@ fn modal(
                     WM_HOTKEY if g.keys.lookup(m.wParam as i32) == Some("release") => {
                         return Ok(true);
                     }
-                    CLOSE => return Ok(true),
+                    CLOSE => return Ok(m.hwnd == g.h),
                     ACT | WM_HOTKEY => continue,
                     _ => {}
                 }
+            }
+            if m.message == WM_TIMER && m.hwnd == f.h {
+                if let Err(e) = action(g, -1, 0) {
+                    set(f.child(70), &error(&e));
+                }
+                continue;
             }
             if m.message == CLOSE && m.hwnd == f.h || m.message == WM_KEYDOWN && m.wParam == 27 {
                 return Ok(false);

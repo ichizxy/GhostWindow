@@ -1,6 +1,7 @@
 //! One pump, one hotkey owner and one pointer sample for all live windows.
 use super::*;
 use crate::{controller, profiles, runtime, source::Guard};
+use source::freeze::{self, Grant};
 use std::collections::HashSet;
 use std::{
     cell::OnceCell,
@@ -18,6 +19,12 @@ pub(super) struct Window {
 }
 
 impl Window {
+    pub fn freeze_state(&self) -> Option<(bool, bool)> {
+        if self.fault.is_some() {
+            return None;
+        }
+        self.c.freeze.as_ref().map(|f| (f.paused, f.changing()))
+    }
     pub fn auto(&self) -> bool {
         self.c.a.hover || self.c.holding()
     }
@@ -36,6 +43,10 @@ impl Window {
     pub fn drive(&mut self, id: u32, value: isize) -> Res {
         check(self.fault.is_none(), "restore_failed")?;
         check(
+            self.c.freeze.is_none() || matches!(id, ipc::SHOW | ipc::RESCUE | ipc::HOVER),
+            "freeze_mode",
+        )?;
+        check(
             self.ready() || !matches!((id, value), (ipc::HOVER | ipc::HOLD, 1) | (ipc::SHOW, 0)),
             "select_first",
         )?;
@@ -45,10 +56,19 @@ impl Window {
             "hold_not_configured",
         )?;
         self.due = Instant::now();
+        if id == ipc::SHOW
+            && value == 0
+            && self.freeze_state() == Some((true, false))
+            && self.c.a.hidden
+        {
+            // Manual hide cancels hover without a spurious resume/suspend pair.
+            return self.c.command(id, value);
+        }
         self.c
             .safe()
             .and_then(|_| self.c.command(id, value))
             .and_then(|_| self.c.finish_show())
+            .and_then(|_| self.c.sync_freeze())
             .inspect_err(|e| self.fault = Some(e.clone()))
     }
 }
@@ -84,6 +104,8 @@ pub(super) struct Group {
 impl Group {
     pub fn new(h: HWND) -> Res<Self> {
         let config = keys::load()?;
+        let mut keys = Keys::new(h);
+        let warning = keys.idle_panel(&config)?;
         let profiles = profiles::load();
         let profile_error = profiles.is_err();
         Ok(Self {
@@ -92,9 +114,9 @@ impl Group {
             skipped: HashSet::new(),
             next_scan: Instant::now() + Duration::from_secs(2),
             items: vec![],
-            keys: Keys::new(h),
+            keys,
             config,
-            warning: profile_error.then(|| "profile_config".to_string()),
+            warning: warning.or_else(|| profile_error.then(|| "profile_config".to_string())),
             h,
         })
     }
@@ -142,6 +164,10 @@ impl Group {
             let a = &row.a;
             if a.was_minimized
                 || self.index(a.hwnd).is_some()
+                || self
+                    .items
+                    .iter()
+                    .any(|w| w.c.freeze.is_some() && w.c.a.pid == a.pid)
                 || !profiles::find(&self.profiles, &a.image).is_some_and(|p| p.auto)
             {
                 continue;
@@ -178,8 +204,7 @@ impl Group {
     // Stage the complete chord set before mutating any live rule.
     fn register(&mut self, replace: Option<usize>, new: Option<&Preferences>) -> Res {
         if self.items.is_empty() && new.is_none() {
-            self.keys = Keys::new(self.h);
-            self.warning = None;
+            self.warning = self.keys.idle_panel(&self.config)?;
             return Ok(());
         }
         let rules = self
@@ -205,6 +230,19 @@ impl Group {
     pub fn rule(&mut self, i: usize, s: Preferences) -> Res {
         check(self.items[i].fault.is_none(), "restore_failed")?;
         s.packed()?;
+        if self.items[i].c.freeze.is_some() {
+            // Editing delays must not briefly resume a paused process.
+            let w = &mut self.items[i];
+            let next = Preferences {
+                hover_ms: s.hover_ms,
+                reveal_ms: s.reveal_ms,
+                ..w.c.settings.clone()
+            };
+            check(s == next, "freeze_mode")?;
+            w.c.settings = next;
+            w.due = Instant::now();
+            return Ok(());
+        }
         self.register(Some(i), Some(&s))?;
         let w = &mut self.items[i];
         let running = w.auto();
@@ -222,7 +260,24 @@ impl Group {
         Ok(())
     }
     pub fn add(&mut self, a: Lease, title: String, rule: Preferences) -> Res {
-        self.attach(a, title, rule, None)
+        self.attach(a, title, rule, None, None)
+    }
+    pub fn freeze(&mut self, mut a: Lease, grant: Grant) -> Res {
+        check(self.config.freeze_enabled, "freeze_disabled")?;
+        check(
+            !self.items.iter().any(|w| w.c.a.pid == a.pid),
+            "freeze_siblings",
+        )?;
+        freeze::eligible(&a, grant)?;
+        a.whole = true;
+        a.validate()?;
+        a.probe()?;
+        let title = caption(a.hwnd as HWND);
+        let rule = Preferences {
+            hover_ms: 500,
+            ..Preferences::default()
+        };
+        self.attach(a, title, rule, None, Some(grant))
     }
     fn attach(
         &mut self,
@@ -230,8 +285,16 @@ impl Group {
         title: String,
         rule: Preferences,
         crop: Option<(Rect, crate::session::CropPolicy)>,
+        grant: Option<Grant>,
     ) -> Res {
         check(self.index(a.hwnd).is_none(), "already_managed")?;
+        check(
+            !self
+                .items
+                .iter()
+                .any(|w| w.c.a.pid == a.pid && w.c.freeze.is_some()),
+            "freeze_siblings",
+        )?;
         self.register(None, Some(&rule))?;
         a.managed = true;
         let save = a.save();
@@ -257,6 +320,10 @@ impl Group {
             c.a.configure_visuals(&rule)?;
             c.settings = rule;
             c.grace(1200);
+            if let Some(grant) = grant {
+                c.freeze = Some(freeze::Client::start(&c.a, grant)?);
+                c.toggle_auto()?;
+            }
             let watch = Watch::new(&c.a);
             source::persist(&format!("{token}.bar"), &(self.h as i64).to_le_bytes())?;
             // SAFETY: panel owns one integer property per generation.
@@ -294,12 +361,15 @@ impl Group {
             a.probe()?;
         }
         let rule = self.preset(&a);
-        self.attach(a, caption(hwnd as HWND), rule, request.crop)?;
+        self.attach(a, caption(hwnd as HWND), rule, request.crop, None)?;
         Ok(self.items[self.index(hwnd).ok_or("source_lost")?].c.a.token)
     }
     pub fn release(&mut self, i: usize) -> Res {
         let w = &mut self.items[i];
         let token = w.c.a.token;
+        if let Some(client) = &mut w.c.freeze {
+            client.stop().inspect_err(|e| w.fault = Some(e.clone()))?;
+        }
         if let Err(e) = Lease::by_token(token).and_then(|a| {
             check(
                 a.hwnd == w.c.a.hwnd
@@ -357,8 +427,13 @@ impl Group {
             }
             let busy = paused == Some(w.c.a.hwnd) || paused == Some(0);
             if changed || busy || !w.c.idle_with(w.watch.active(), cursor) {
-                let before = (w.auto(), w.c.a.hidden, w.ready(), w.style);
+                let before = (w.auto(), w.c.a.hidden, w.ready(), w.style, w.freeze_state());
                 if let Err(mut e) = w.c.tick_with(busy, false, cursor) {
+                    if let Some(client) = &mut w.c.freeze {
+                        // The window may have vanished while its Job still
+                        // contains live children. EOF lets the owner wake them.
+                        client.disconnect();
+                    }
                     if e == "chrome_reset" {
                         runtime::trace(w.c.a.token, "crop_reset", &e);
                         match w.c.stop_reset_crop() {
@@ -374,7 +449,7 @@ impl Group {
                     dirty = true;
                 }
                 w.style = (w.c.a.maximized(), source::top(w.c.a.hwnd));
-                dirty |= before != (w.auto(), w.c.a.hidden, w.ready(), w.style);
+                dirty |= before != (w.auto(), w.c.a.hidden, w.ready(), w.style, w.freeze_state());
             }
             w.due = now + Duration::from_millis(w.interval().saturating_sub(4) as u64);
         }

@@ -110,8 +110,14 @@ fn surface(h: HWND, dc: HDC, combo: bool) {
         let enabled = IsWindowEnabled(h) != 0;
         let focus = GetFocus() == h;
         let hot = enabled && !GetPropW(h, windows_sys::w!("Hot")).is_null();
-        let ink = if enabled { INK } else { 0xafa89e };
-        let accent = if enabled { TEAL } else { 0xbeb4aa };
+        let warning = GetDlgCtrlID(h) == editor::ALLOW_FREEZE;
+        let (ink, accent) = if !enabled {
+            (0xafa89e, 0xbeb4aa)
+        } else if warning {
+            (BLOOD, BLOOD)
+        } else {
+            (INK, TEAL)
+        };
         if combo {
             let open = SendMessageW(h, CB_GETDROPPEDSTATE, 0, 0) != 0;
             round(
@@ -145,7 +151,18 @@ fn surface(h: HWND, dc: HDC, combo: bool) {
             let side = px(18);
             let mut mark = rect(px(2), (r.bottom - side) / 2, side, side);
             if focus || hot {
-                round(dc, r, px(12), if focus { MINT } else { SOFT });
+                round(
+                    dc,
+                    r,
+                    px(12),
+                    if warning {
+                        BLUSH
+                    } else if focus {
+                        MINT
+                    } else {
+                        SOFT
+                    },
+                );
             }
             let radius = if radio { side } else { px(8) };
             round(
@@ -173,7 +190,7 @@ fn surface(h: HWND, dc: HDC, combo: bool) {
                 r,
                 &caption(h),
                 px(15),
-                radio && on,
+                warning || (radio && on),
                 if radio && on { accent } else { ink },
                 false,
             );

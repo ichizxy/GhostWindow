@@ -296,7 +296,7 @@ pub fn run(c: &mut Controller, crop: Option<Rect>, auto_hide: bool) -> Res {
         SetWindowLongPtrW(f.h, GWLP_USERDATA, &bridge as *const _ as isize);
     }
     let _endpoint = Endpoint(f.h);
-    let _tray = tray::Tray::install(f.h);
+    let _tray = tray::Tray::install(f.h, bridge.controller.borrow().can_fold);
     f.show();
     let result = loop {
         let result = pump(&f, &bridge, &mut last, &watch);
@@ -388,11 +388,12 @@ fn pump(f: &Form, bridge: &Bridge, last: &mut Option<BarState>, watch: &events::
                     c.command(ipc::SHOW, 1)?;
                     refresh(&c)?;
                 }
-                Some(tray::Action::Settings) => {
+                Some(tray::Action::Settings { hide }) => {
                     f.show();
+                    let id = if hide { editor::HIDE_TRAY } else { EDIT };
                     // SAFETY: route to the same handler as the Settings button.
                     unsafe {
-                        PostMessageW(f.h, ACT, EDIT as usize, 0);
+                        PostMessageW(f.h, ACT, id as usize, 0);
                     }
                 }
                 None => {}
@@ -507,8 +508,8 @@ fn pump(f: &Form, bridge: &Bridge, last: &mut Option<BarState>, watch: &events::
                                 c.command(ipc::TASKBAR, on as isize)?;
                             }
                             17 if c.can_fold => toolbar(f.h, IsWindowVisible(f.h) == 0),
-                            EDIT => {
-                                if editor::open(f, Some(&mut c))? {
+                            EDIT | editor::HIDE_TRAY => {
+                                if editor::open(f, Some(&mut c), id == editor::HIDE_TRAY)? {
                                     return Ok(());
                                 }
                                 bridge.title(f, &c);

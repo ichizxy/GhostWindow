@@ -29,7 +29,7 @@ pub fn records() -> Res<Vec<i64>> {
     Ok(slots)
 }
 pub fn pending() -> bool {
-    !records().is_ok_and(|v| v.is_empty())
+    !records().is_ok_and(|v| v.is_empty()) || !freeze::records().is_ok_and(|v| v.is_empty())
 }
 fn publish(name: &str, data: &[u8], replace: bool) -> Res {
     let path = dir().join(name);
@@ -60,7 +60,22 @@ pub fn persist(name: &str, data: &[u8]) -> Res {
 }
 pub fn recover(token: i64) -> Res {
     let mut result = Ok(());
+    let mut blocked = vec![];
+    let ids = if token == 0 {
+        freeze::records()?
+    } else {
+        vec![token]
+    };
+    for id in ids {
+        if let Err(e) = freeze::recover(id) {
+            blocked.push(id);
+            result = Err(e);
+        }
+    }
     for slot in records()? {
+        if blocked.contains(&slot) {
+            continue;
+        }
         if token != 0 && slot != 0 && token != slot {
             continue;
         }
@@ -206,7 +221,7 @@ impl Lease {
             true,
         )
     }
-    fn ready(&self) -> Res {
+    pub(super) fn ready(&self) -> Res {
         self.identity(true)?;
         self.ping()?;
         self.identity(true)

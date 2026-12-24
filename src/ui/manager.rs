@@ -7,6 +7,7 @@ use std::cell::Cell;
 use view::View;
 
 mod catalog;
+mod frost;
 mod group;
 mod learn;
 pub(super) mod paint;
@@ -22,6 +23,25 @@ pub(crate) fn caption(h: HWND) -> String {
 }
 fn error(e: &str) -> String {
     match e {
+        "freeze_disabled" => t!("freeze_disabled").into_owned(),
+        "freeze_unsupported" => t!("freeze_unsupported").into_owned(),
+        "freeze_children" => t!("freeze_children").into_owned(),
+        "freeze_prior_pause" => t!("freeze_prior_pause").into_owned(),
+        "freeze_scope" => t!("freeze_scope").into_owned(),
+        "freeze_siblings" => t!("freeze_siblings").into_owned(),
+        "freeze_timeout" => t!("freeze_timeout").into_owned(),
+        "freeze_profile" => t!("freeze_profile").into_owned(),
+        "freeze_locator" => t!("freeze_locator").into_owned(),
+        "freeze_transfer" => t!("freeze_transfer").into_owned(),
+        "freeze_unknown" | "freeze_record" => t!("freeze_unknown").into_owned(),
+        "freeze_path" => t!("freeze_path").into_owned(),
+        "freeze_mode" => t!("freeze_mode_error").into_owned(),
+        "restart_single" => t!("restart_single").into_owned(),
+        "chrome_profile" => t!("chrome_profile").into_owned(),
+        "chrome_taken" => t!("chrome_taken").into_owned(),
+        "restart_close" => t!("restart_close").into_owned(),
+        "restart_timeout" => t!("restart_timeout").into_owned(),
+        e if e.starts_with("freeze_") => t!("freeze_failed", reason = e).into_owned(),
         "switcher" => t!("switcher_error").into_owned(),
         "profile_config" => t!("profile_config").into_owned(),
         "profile_save" => t!("save_error").into_owned(),
@@ -174,12 +194,12 @@ pub(super) fn message(h: HWND, m: u32, w: usize, l: isize) -> Option<isize> {
     })
 }
 
-pub fn manage(initial: &[(u32, isize)]) -> Res {
+pub fn manage(initial: &[(u32, isize)], review: Option<(source::freeze::Method, &str)>) -> Res {
     let (f, mut v) = view::form()?;
     let mut g = match Group::new(f.h) {
         Ok(g) => g,
         Err(e) if initial.is_empty() && e == "hotkey_config" => {
-            editor::open(&f, None)?;
+            editor::open(&f, None, false)?;
             Group::new(f.h)?
         }
         Err(e) => return Err(e),
@@ -206,7 +226,7 @@ pub fn manage(initial: &[(u32, isize)]) -> Res {
         SetWindowLongPtrW(f.h, 0, &panel as *const _ as isize);
     }
     let _guard = Installed(f.h);
-    let _tray = tray::Tray::install(f.h);
+    let _tray = tray::Tray::install(f.h, panel.group.borrow().foldable());
     f.show();
     v.reset(&f, &panel.group.borrow());
     // SAFETY: Installed clears the discovery marker before the panel drops.
@@ -214,7 +234,14 @@ pub fn manage(initial: &[(u32, isize)]) -> Res {
         unsafe { SetPropW(f.h, ipc::panel::MARK, 1 as HANDLE) } != 0,
         "toolbar_identity",
     )?;
-    let result = pump(&f, &panel, &mut v);
+    let result = (|| {
+        if let Some(review) = review
+            && frost::open(&f, &mut panel.group.borrow_mut(), &mut v, Some(review))?
+        {
+            return Ok(());
+        }
+        pump(&f, &panel, &mut v)
+    })();
     v.preview = None;
     panel.group.borrow_mut().release_all()?;
     result
@@ -292,6 +319,7 @@ fn action(f: &Form, p: &Panel, v: &mut View, id: i32) -> Res<bool> {
     let h = v.selected;
     let mut g = p.group.borrow_mut();
     match id {
+        39 => return frost::open(f, &mut g, v, None),
         30 => {
             v.read(f)?;
             let old = v.rule.clone();
@@ -343,19 +371,18 @@ fn action(f: &Form, p: &Panel, v: &mut View, id: i32) -> Res<bool> {
             picker::restart(f.h)?;
             return Ok(true);
         }
-        10 => {
-            if g.items.is_empty() {
-                editor::open(f, None)?;
-            } else {
-                // Keep all sessions alive while editing global defaults.
-                let mut keys = std::mem::replace(&mut g.keys, Keys::new(f.h));
-                let r = editor::dialog(f, None, &mut keys, true, || {
-                    g.tick(None, Some(0));
-                });
-                g.keys = keys;
-                if r? {
-                    return Ok(true);
-                }
+        10 | editor::HIDE_TRAY => {
+            // Even an idle panel can own the shortcut for a hidden tray.
+            let mut keys = std::mem::replace(&mut g.keys, Keys::new(f.h));
+            let scope = editor::Scope::Group {
+                freezing: g.items.iter().any(|w| w.c.freeze.is_some()),
+            };
+            let r = editor::dialog(f, None, &mut keys, scope, id == editor::HIDE_TRAY, || {
+                g.tick(None, Some(0));
+            });
+            g.keys = keys;
+            if r? {
+                return Ok(true);
             }
             g.config = keys::load()?;
             g.rebind()?;
@@ -405,7 +432,8 @@ fn action(f: &Form, p: &Panel, v: &mut View, id: i32) -> Res<bool> {
                 drop(g);
                 return select(f, v, p, i, false);
             }
-            15 if w.auto() => w.drive(ipc::SHOW, 1)?,
+            40 if w.c.freeze.is_some() && !w.c.a.hidden => w.drive(ipc::SHOW, 0)?,
+            15 if w.auto() || (w.c.freeze.is_some() && w.c.a.hidden) => w.drive(ipc::SHOW, 1)?,
             15 | 20 => apply(f, v, &mut g, i, id == 15)?,
             22 => w.drive(ipc::SHOW, w.c.a.hidden as isize)?,
             23 => w.drive(ipc::PIN, (!source::top(h)) as isize)?,
@@ -481,6 +509,9 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                 let mut g = p.group.borrow_mut();
                 if let Some(i) = g.index(v.selected) {
                     let c = &mut g.items[i].c;
+                    if c.freeze.is_some() {
+                        continue;
+                    }
                     let r = (|| -> Res {
                         match m.message {
                             WM_LBUTTONDOWN => {
@@ -637,7 +668,10 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                             dirty = true;
                         }
                         Some(tray::Action::Fold) => id = 17,
-                        Some(tray::Action::Settings) => id = 10,
+                        Some(tray::Action::Settings { hide }) => {
+                            f.show();
+                            id = if hide { editor::HIDE_TRAY } else { 10 };
+                        }
                         Some(tray::Action::Exit) => return Ok(()),
                         Some(tray::Action::ShowSource) => {
                             for w in &mut p.group.borrow_mut().items {
@@ -700,6 +734,31 @@ fn pump(f: &Form, p: &Panel, v: &mut View) -> Res {
                     }
                     if matches!(id, 37 | 38) && code == 0 {
                         v.focus_crop(f, &p.group.borrow(), id == 38);
+                        continue;
+                    }
+                    if id == 70 && code == 0 {
+                        let g = p.group.borrow();
+                        let target =
+                            g.items
+                                .iter()
+                                .filter(|w| w.c.freeze.is_some())
+                                .min_by_key(|w| {
+                                    (
+                                        w.freeze_state() != Some((true, false)),
+                                        w.c.a.hwnd == v.selected,
+                                    )
+                                });
+                        if let Some(w) = target {
+                            set(f.child(9), "");
+                            v.active_only = false;
+                            if v.selected == w.c.a.hwnd {
+                                v.refilter(f, &g)
+                            } else {
+                                v.selected = w.c.a.hwnd;
+                                v.list(f, &g);
+                                v.load(f, &g);
+                            }
+                        }
                         continue;
                     }
                     if id == 80 && code == 0 {
